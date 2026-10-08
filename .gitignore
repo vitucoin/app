@@ -1,0 +1,26 @@
+# секреты — никогда в репозиторий
+.env
+.env.*
+!.env.example
+*.dev.vars
+*.local.json
+creds*.json
+
+# зависимости
+node_modules/
+.venv/
+__pycache__/
+
+# сборка
+dist/
+.wrangler/
+
+# временное
+tmp/
+*.log
+
+# редакторы и ОС
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
