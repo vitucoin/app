@@ -1,0 +1,203 @@
+import type { LedgerRow, Sql } from "../types";
+import { DomainError } from "../types";
+import { balanceOf } from "./accounts";
+import { dayKey, monthKey, SEASON_PERIOD } from "../time";
+import { audit } from "../audit";
+
+export interface TransferInput {
+  fromId: number;
+  toId: number;
+  amount: number;
+  reason?: string | null;
+}
+
+export interface TransferResult {
+  opId: string;
+  ledgerIds: [number, number];
+}
+
+/**
+ * Перевод: одна запись журнала (from и to в одной строке) плюс движение двух балансов
+ * одним batch. Идемпотентность по opId. Отрицательный баланс прерывает весь batch
+ * триггером базы.
+ *
+ * Решение против «двух записей на перевод»: при двух записях перевод дублировался бы
+ * в истории каждого участника (обе строки матчатся по from_id/to_id), а сверка
+ * целостности считала бы сумму вдвое. Одна строка сохраняет все инварианты.
+ */
+export async function transfer(sql: Sql, input: TransferInput, opId: string, ts: number): Promise<TransferResult> {
+  if (!Number.isInteger(input.amount) || input.amount <= 0) throw new DomainError("сумма должна быть целым положительным числом");
+  if (input.fromId === input.toId) throw new DomainError("нельзя перевести самому себе");
+
+  await sql.batch([
+    {
+      sql: `INSERT INTO ledger (ts, kind, from_id, to_id, amount, reason, ref, actor_id, op_id)
+            VALUES (?, 'transfer', ?, ?, ?, ?, NULL, ?, ?)`,
+      params: [ts, input.fromId, input.toId, input.amount, input.reason ?? null, input.fromId, opId],
+    },
+    { sql: "UPDATE balances SET balance = balance - ?, updated_at = ? WHERE account_id = ?", params: [input.amount, ts, input.fromId] },
+    { sql: "UPDATE balances SET balance = balance + ?, updated_at = ? WHERE account_id = ?", params: [input.amount, ts, input.toId] },
+  ]);
+  return { opId, ledgerIds: [0, 0] };
+}
+
+export interface AccrualOpts {
+  capMonth: number;
+  capDay: number;
+  capSeason: number;
+}
+
+/**
+ * Начисление от системного источника (эмиссия): код, задание, корректировка владельца.
+ * Капы считаются условным запросом: если кап выбран, изменений нет и начисления нет.
+ */
+export async function accrue(
+  sql: Sql,
+  opts: AccrualOpts,
+  input: {
+    toId: number;
+    amount: number;
+    kind: LedgerRow["kind"];
+    reason: string | null;
+    ref: string | null;
+    actorId: number | null;
+    opId: string;
+  },
+  ts: number,
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  if (!Number.isInteger(input.amount) || input.amount <= 0) throw new DomainError("сумма должна быть целым положительным числом");
+
+  const mKey = monthKey(ts);
+  const dKey = dayKey(ts);
+
+  for (const [period, cap] of [
+    [mKey, opts.capMonth],
+    [dKey, opts.capDay],
+    [SEASON_PERIOD, opts.capSeason],
+  ] as Array<[string, number]>) {
+    if (period === SEASON_PERIOD) {
+      // сезонный кап — на всю систему: сумма начислений с kind IN ('accrual','bonus')
+      const rows = await sql.all<{ total: number }>(
+        `SELECT COALESCE(SUM(amount),0) AS total FROM ledger WHERE kind IN ('accrual','bonus')`,
+      );
+      if ((rows[0]?.total ?? 0) + input.amount > cap) return { ok: false, reason: "исчерпан сезонный лимит эмиссии" };
+    } else {
+      const rows = await sql.all<{ total: number }>(
+        "SELECT total FROM accrual_counters WHERE account_id = ? AND period = ?",
+        input.toId,
+        period,
+      );
+      const cur = rows[0]?.total ?? 0;
+      if (cur + input.amount > cap) return { ok: false, reason: period === mKey ? "исчерпан месячный лимит начисления" : "исчерпан суточный лимит начисления" };
+    }
+  }
+
+  await sql.batch([
+    {
+      sql: `INSERT INTO ledger (ts, kind, from_id, to_id, amount, reason, ref, actor_id, op_id)
+            VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?)`,
+      params: [ts, input.kind, input.toId, input.amount, input.reason, input.ref, input.actorId, input.opId],
+    },
+    { sql: "UPDATE balances SET balance = balance + ?, updated_at = ? WHERE account_id = ?", params: [input.amount, ts, input.toId] },
+    {
+      sql: `INSERT INTO accrual_counters (account_id, period, total) VALUES (?, ?, ?)
+            ON CONFLICT(account_id, period) DO UPDATE SET total = total + excluded.total`,
+      params: [input.toId, mKey, input.amount],
+    },
+    {
+      sql: `INSERT INTO accrual_counters (account_id, period, total) VALUES (?, ?, ?)
+            ON CONFLICT(account_id, period) DO UPDATE SET total = total + excluded.total`,
+      params: [input.toId, dKey, input.amount],
+    },
+  ]);
+  return { ok: true };
+}
+
+/** Корректировка владельца: компенсирующая запись. Положительная сумма — начисление, отрицательная — списание. */
+export async function correct(
+  sql: Sql,
+  opts: AccrualOpts,
+  input: { accountId: number; amount: number; reason: string; actorId: number; opId: string },
+  ts: number,
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  if (!Number.isInteger(input.amount) || input.amount === 0) throw new DomainError("сумма корректировки — целое, не ноль");
+  if (input.amount > 0) {
+    const r = await accrue(sql, opts, {
+      toId: input.accountId,
+      amount: input.amount,
+      kind: "correction",
+      reason: input.reason,
+      ref: null,
+      actorId: input.actorId,
+      opId: input.opId,
+    }, ts);
+    if (!r.ok) return r;
+    await audit(sql, ts, input.actorId, "correction", input.accountId, `+${input.amount} ${input.reason}`);
+    return { ok: true };
+  }
+  const amount = -input.amount;
+  const bal = await balanceOf(sql, input.accountId);
+  if (bal < amount) return { ok: false, reason: "недостаточно витов для списания корректировкой" };
+  await sql.batch([
+    {
+      sql: `INSERT INTO ledger (ts, kind, from_id, to_id, amount, reason, ref, actor_id, op_id)
+            VALUES (?, 'correction', ?, NULL, ?, ?, NULL, ?, ?)`,
+      params: [ts, input.accountId, amount, input.reason, input.actorId, input.opId],
+    },
+    { sql: "UPDATE balances SET balance = balance - ?, updated_at = ? WHERE account_id = ?", params: [amount, ts, input.accountId] },
+  ]);
+  await audit(sql, ts, input.actorId, "correction", input.accountId, `-${amount} ${input.reason}`);
+  return { ok: true };
+}
+
+export interface HistoryItem {
+  id: number;
+  ts: number;
+  kind: string;
+  direction: "in" | "out";
+  counterparty: number | null;
+  amount: number;
+  reason: string | null;
+  ref: string | null;
+}
+
+export async function history(sql: Sql, accountId: number, limit = 20, offset = 0): Promise<HistoryItem[]> {
+  const rows = await sql.all<LedgerRow & { dir: string; counterparty: number | null }>(
+    `SELECT *, CASE WHEN from_id = ? THEN 'out' ELSE 'in' END AS dir,
+            CASE WHEN from_id = ? THEN to_id ELSE from_id END AS counterparty
+     FROM ledger WHERE from_id = ? OR to_id = ? ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?`,
+    accountId,
+    accountId,
+    accountId,
+    accountId,
+    limit,
+    offset,
+  );
+  return rows.map((r) => ({
+    id: r.id,
+    ts: r.ts,
+    kind: r.kind,
+    direction: r.dir === "out" ? "out" : "in",
+    counterparty: r.counterparty,
+    amount: r.amount,
+    reason: r.reason,
+    ref: r.ref,
+  }));
+}
+
+/** Сверка целостности: сумма журнала по счёту против кэша баланса. */
+export async function integrityCheck(sql: Sql): Promise<Array<{ account_id: number; journal: number; cached: number }>> {
+  const rows = await sql.all<{ account_id: number; journal: number }>(
+    `SELECT account_id, SUM(delta) AS journal FROM (
+       SELECT from_id AS account_id, -amount AS delta FROM ledger WHERE from_id IS NOT NULL
+       UNION ALL
+       SELECT to_id AS account_id, amount AS delta FROM ledger WHERE to_id IS NOT NULL
+     ) GROUP BY account_id`,
+  );
+  const out: Array<{ account_id: number; journal: number; cached: number }> = [];
+  for (const r of rows) {
+    const cached = await balanceOf(sql, r.account_id);
+    if (cached !== r.journal) out.push({ account_id: r.account_id, journal: r.journal, cached });
+  }
+  return out;
+}

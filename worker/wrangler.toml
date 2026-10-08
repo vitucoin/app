@@ -1,0 +1,16 @@
+name = "vitucoin-api"
+main = "src/index.ts"
+compatibility_date = "2026-09-01"
+workers_dev = true
+
+# Ключи верхнего уровня — строго до первой таблицы [[...]] (урок TOML-парсера).
+
+[[d1_databases]]
+binding = "DB"
+database_name = "vitucoin"
+database_id = "191e79dc-51c0-484b-bdd9-b25663544754"
+migrations_dir = "migrations"
+
+[[kv_namespaces]]
+binding = "KV"
+id = "73d1af027a424e63835cd90866588c76"
