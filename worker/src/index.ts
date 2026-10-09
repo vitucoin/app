@@ -16,7 +16,9 @@ function makeBot(env: Env) {
   // Пользователь мог заблокировать бота или удалить чат: ошибка отправки
   // не должна ронять вебхук в 500, иначе Telegram будет повторять апдейт.
   bot.catch((err) => {
-    console.error("bot error:", err.error?.message ?? String(err.error ?? err).slice(0, 300));
+    const e = err.error;
+    const msg = e instanceof Error ? e.message : String(e).slice(0, 300);
+    console.error("bot error:", msg);
   });
   return bot;
 }
