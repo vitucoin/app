@@ -12,7 +12,13 @@ import { claimUpdate } from "./domain/ops";
 import { audit } from "./audit";
 
 function makeBot(env: Env) {
-  return new Bot(env.BOT_TOKEN);
+  const bot = new Bot(env.BOT_TOKEN);
+  // Пользователь мог заблокировать бота или удалить чат: ошибка отправки
+  // не должна ронять вебхук в 500, иначе Telegram будет повторять апдейт.
+  bot.catch((err) => {
+    console.error("bot error:", err.error?.message ?? String(err.error ?? err).slice(0, 300));
+  });
+  return bot;
 }
 
 export default {
@@ -93,8 +99,12 @@ export default {
       }
     }
     if (expired.length && settings.adminChatId) {
-      const bot = makeBot(env);
-      await bot.api.sendMessage(settings.adminChatId, `Автоматически сняты флаги: ${expired.map((e) => e.replace("flag:", "")).join(", ")}`);
+      try {
+        const bot = makeBot(env);
+        await bot.api.sendMessage(settings.adminChatId, `Автоматически сняты флаги: ${expired.map((e) => e.replace("flag:", "")).join(", ")}`);
+      } catch (e) {
+        console.error("notify failed:", String(e).slice(0, 200));
+      }
       await audit(sql, ts, null, "flag_change", null, `auto-expired: ${expired.join(",")}`);
     }
   },
