@@ -72,7 +72,16 @@ export default {
 
       const bot = makeBot(env);
       registerHandlers(bot, { sql, flags, settings, rand: secureRand() });
-      return webhookCallback(bot, "cloudflare-mod")(request);
+      // webhookCallback в grammy зовёт bot.handleUpdate напрямую, минуя bot.catch:
+      // ошибка отправки (чат заблокирован и т.п.) вылетела бы в 500, и Telegram
+      // повторил бы апдейт. Апдейт уже учтён в ops, поэтому отвечаем 200.
+      try {
+        return await webhookCallback(bot, "cloudflare-mod")(request);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        console.error("webhook handler error:", msg.slice(0, 300));
+        return Response.json({ ok: true, handled: false });
+      }
     }
 
     const api = buildApi({ sql, flags, settings, rand: secureRand(), botToken: env.BOT_TOKEN });
