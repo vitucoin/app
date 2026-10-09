@@ -10,12 +10,27 @@ export interface FlagStore {
 }
 
 export function kvFlagStore(kv: KVNamespace): FlagStore {
+  // KV не поддерживает TTL записи, поэтому срок храним в значении: "1|<unix-срок>".
+  const pack = (value: string, ttlSec?: number) => (ttlSec ? `1|${Date.now() / 1000 + ttlSec}` : `0|${value === "1" ? "1" : value}`);
+  const unpack = (raw: string): string | null => {
+    const i = raw.indexOf("|");
+    if (i < 0) return raw;
+    const flag = raw.slice(0, i);
+    const body = raw.slice(i + 1);
+    if (flag === "1") {
+      const until = Number(body);
+      return Date.now() / 1000 < until ? "1" : null;
+    }
+    return body;
+  };
   return {
     async get(key) {
-      return kv.get(key);
+      const raw = await kv.get(key);
+      if (raw === null) return null;
+      return unpack(raw);
     },
     async put(key, value, ttlSec) {
-      await kv.put(key, value, ttlSec ? { expirationTtl: ttlSec } : undefined);
+      await kv.put(key, pack(value, ttlSec));
     },
     async delete(key) {
       await kv.delete(key);
@@ -26,7 +41,8 @@ export function kvFlagStore(kv: KVNamespace): FlagStore {
       for (;;) {
         const r = await kv.list({ prefix, cursor });
         for (const k of r.keys) {
-          const v = await kv.get(k.name);
+          const raw = await kv.get(k.name);
+          const v = raw === null ? null : unpack(raw);
           if (v !== null) out.push({ key: k.name, value: v });
         }
         if (!r.list_complete) cursor = r.cursor;

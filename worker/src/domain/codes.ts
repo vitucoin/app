@@ -2,8 +2,7 @@ import type { Sql } from "../types";
 import { DomainError } from "../types";
 import { generateCode } from "../logins";
 import { audit } from "../audit";
-import { accrue } from "./money";
-import type { AccrualOpts } from "./money";
+import { accrueChecks, accrueStmts, type AccrualOpts } from "./money";
 
 export interface CodeRow {
   id: number;
@@ -125,33 +124,31 @@ export async function activateCode(
     return { ok: false, reason: "награда за код для зарегистрированных равна нулю" };
   }
 
-  const acc = await accrue(
-    sql,
-    opts,
-    {
-      toId: input.accountId,
-      amount,
-      kind: row.kind === "qr" ? "bonus" : "accrual",
-      reason: `код ${row.code}${row.label ? ` (${row.label})` : ""}`,
-      ref: `code:${row.id}`,
-      actorId: input.accountId,
-      opId: input.opId,
-    },
-    ts,
-  );
-  if (!acc.ok) {
+  const checks = await accrueChecks(sql, opts, input.accountId, amount, ts);
+  if (!checks.ok) {
     await rollback();
-    return { ok: false, reason: acc.reason };
+    return { ok: false, reason: checks.reason };
   }
 
-  await sql.run(
-    "INSERT INTO code_activations (code_id, account_id, amount, is_new_user, ts) VALUES (?, ?, ?, ?, ?)",
-    row.id,
-    input.accountId,
-    amount,
-    isNewUser ? 1 : 0,
-    ts,
-  );
+  // Активация и начисление — один batch: при сбое вставки активации начисление откатывается.
+  await sql.batch([
+    {
+      sql: "INSERT INTO code_activations (code_id, account_id, amount, is_new_user, ts) VALUES (?, ?, ?, ?, ?)",
+      params: [row.id, input.accountId, amount, isNewUser ? 1 : 0, ts],
+    },
+    ...accrueStmts(
+      {
+        toId: input.accountId,
+        amount,
+        kind: row.kind === "qr" ? "bonus" : "accrual",
+        reason: `код ${row.code}${row.label ? ` (${row.label})` : ""}`,
+        ref: `code:${row.id}`,
+        actorId: input.accountId,
+        opId: input.opId,
+      },
+      ts,
+    ),
+  ]);
   return { ok: true, amount, isNewUser };
 }
 

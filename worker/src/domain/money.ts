@@ -1,7 +1,7 @@
-import type { LedgerRow, Sql } from "../types";
+import type { LedgerRow, Sql, Stmt } from "../types";
 import { DomainError } from "../types";
 import { balanceOf } from "./accounts";
-import { dayKey, monthKey, SEASON_PERIOD } from "../time";
+import { dayKey, monthKey } from "../time";
 import { audit } from "../audit";
 
 export interface TransferInput {
@@ -47,52 +47,54 @@ export interface AccrualOpts {
   capSeason: number;
 }
 
-/**
- * Начисление от системного источника (эмиссия): код, задание, корректировка владельца.
- * Капы считаются условным запросом: если кап выбран, изменений нет и начисления нет.
- */
-export async function accrue(
+export interface AccrualInput {
+  toId: number;
+  amount: number;
+  kind: LedgerRow["kind"];
+  reason: string | null;
+  ref: string | null;
+  actorId: number | null;
+  opId: string;
+}
+
+/** Проверки капов без записи. Возвращает причину отказа или ok. */
+export async function accrueChecks(
   sql: Sql,
   opts: AccrualOpts,
-  input: {
-    toId: number;
-    amount: number;
-    kind: LedgerRow["kind"];
-    reason: string | null;
-    ref: string | null;
-    actorId: number | null;
-    opId: string;
-  },
+  toId: number,
+  amount: number,
   ts: number,
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
-  if (!Number.isInteger(input.amount) || input.amount <= 0) throw new DomainError("сумма должна быть целым положительным числом");
-
   const mKey = monthKey(ts);
   const dKey = dayKey(ts);
 
-  for (const [period, cap] of [
-    [mKey, opts.capMonth],
-    [dKey, opts.capDay],
-    [SEASON_PERIOD, opts.capSeason],
-  ] as Array<[string, number]>) {
-    if (period === SEASON_PERIOD) {
-      // сезонный кап — на всю систему: сумма начислений с kind IN ('accrual','bonus')
-      const rows = await sql.all<{ total: number }>(
-        `SELECT COALESCE(SUM(amount),0) AS total FROM ledger WHERE kind IN ('accrual','bonus')`,
-      );
-      if ((rows[0]?.total ?? 0) + input.amount > cap) return { ok: false, reason: "исчерпан сезонный лимит эмиссии" };
-    } else {
-      const rows = await sql.all<{ total: number }>(
-        "SELECT total FROM accrual_counters WHERE account_id = ? AND period = ?",
-        input.toId,
-        period,
-      );
-      const cur = rows[0]?.total ?? 0;
-      if (cur + input.amount > cap) return { ok: false, reason: period === mKey ? "исчерпан месячный лимит начисления" : "исчерпан суточный лимит начисления" };
-    }
-  }
+  const season = await sql.all<{ total: number }>(
+    `SELECT COALESCE(SUM(amount),0) AS total FROM ledger WHERE kind IN ('accrual','bonus')`,
+  );
+  if ((season[0]?.total ?? 0) + amount > opts.capSeason) return { ok: false, reason: "исчерпан сезонный лимит эмиссии" };
 
-  await sql.batch([
+  const month = await sql.all<{ total: number }>(
+    "SELECT total FROM accrual_counters WHERE account_id = ? AND period = ?",
+    toId,
+    mKey,
+  );
+  if ((month[0]?.total ?? 0) + amount > opts.capMonth) return { ok: false, reason: "исчерпан месячный лимит начисления" };
+
+  const day = await sql.all<{ total: number }>(
+    "SELECT total FROM accrual_counters WHERE account_id = ? AND period = ?",
+    toId,
+    dKey,
+  );
+  if ((day[0]?.total ?? 0) + amount > opts.capDay) return { ok: false, reason: "исчерпан суточный лимит начисления" };
+
+  return { ok: true };
+}
+
+/** Записи начисления: журнал, баланс, счётчики капов. Вставляются в общий batch вызывающего. */
+export function accrueStmts(input: AccrualInput, ts: number): Stmt[] {
+  const mKey = monthKey(ts);
+  const dKey = dayKey(ts);
+  return [
     {
       sql: `INSERT INTO ledger (ts, kind, from_id, to_id, amount, reason, ref, actor_id, op_id)
             VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?)`,
@@ -109,7 +111,23 @@ export async function accrue(
             ON CONFLICT(account_id, period) DO UPDATE SET total = total + excluded.total`,
       params: [input.toId, dKey, input.amount],
     },
-  ]);
+  ];
+}
+
+/**
+ * Начисление от системного источника (эмиссия): код, задание, корректировка владельца.
+ * Капы считаются условно: если кап выбран, начисления нет.
+ */
+export async function accrue(
+  sql: Sql,
+  opts: AccrualOpts,
+  input: AccrualInput,
+  ts: number,
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  if (!Number.isInteger(input.amount) || input.amount <= 0) throw new DomainError("сумма должна быть целым положительным числом");
+  const checks = await accrueChecks(sql, opts, input.toId, input.amount, ts);
+  if (!checks.ok) return checks;
+  await sql.batch(accrueStmts(input, ts));
   return { ok: true };
 }
 
