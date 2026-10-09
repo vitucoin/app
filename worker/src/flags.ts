@@ -9,20 +9,10 @@ export interface FlagStore {
   list(prefix: string): Promise<Array<{ key: string; value: string }>>;
 }
 
-export function kvFlagStore(kv: KVNamespace): FlagStore {
+export function kvFlagStore(kv: KVNamespace, now: () => number = () => Date.now() / 1000): FlagStore {
   // KV не поддерживает TTL записи, поэтому срок храним в значении: "1|<unix-срок>".
-  const pack = (value: string, ttlSec?: number) => (ttlSec ? `1|${Date.now() / 1000 + ttlSec}` : `0|${value === "1" ? "1" : value}`);
-  const unpack = (raw: string): string | null => {
-    const i = raw.indexOf("|");
-    if (i < 0) return raw;
-    const flag = raw.slice(0, i);
-    const body = raw.slice(i + 1);
-    if (flag === "1") {
-      const until = Number(body);
-      return Date.now() / 1000 < until ? "1" : null;
-    }
-    return body;
-  };
+  const pack = (value: string, ttlSec?: number) => packFlag(value, ttlSec, now());
+  const unpack = (raw: string): string | null => unpackFlag(raw, now());
   return {
     async get(key) {
       const raw = await kv.get(key);
@@ -72,6 +62,21 @@ export function memFlagStore(): FlagStore {
 }
 
 const flagKey = (name: FlagName) => `flag:${name}`;
+
+/** Значение флага в KV: "1|<unix-срок>" для включённого с TTL, "0|1" для постоянного. */
+export function packFlag(value: string, ttlSec: number | undefined, nowSec: number): string {
+  return ttlSec ? `1|${nowSec + ttlSec}` : `0|${value === "1" ? "1" : value}`;
+}
+
+/** null — флаг выключен или истёк. */
+export function unpackFlag(raw: string, nowSec: number): string | null {
+  const i = raw.indexOf("|");
+  if (i < 0) return raw;
+  const kind = raw.slice(0, i);
+  const body = raw.slice(i + 1);
+  if (kind === "1") return nowSec < Number(body) ? "1" : null;
+  return body;
+}
 
 /** readonly выключает все модули сразу; отдельный флаг модуля выключает только его. */
 export async function isModuleOn(store: FlagStore, name: ModuleName): Promise<boolean> {

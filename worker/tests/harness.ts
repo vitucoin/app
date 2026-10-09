@@ -51,4 +51,25 @@ export function seededRand(seed: number): () => number {
   };
 }
 
+/** Фейковый KVNamespace с управляемыми часами: TTL проверяется по now(). */
+export function makeFakeKv(now: () => number): KVNamespace {
+  const m = new Map<string, string>();
+  return {
+    async get(key: string) {
+      return m.has(key) ? (m.get(key) as string) : null;
+    },
+    async put(key: string, value: string) {
+      m.set(key, value);
+    },
+    async delete(key: string) {
+      m.delete(key);
+    },
+    async list(opts?: { prefix?: string }) {
+      const keys = [...m.keys()].filter((k) => !opts?.prefix || k.startsWith(opts.prefix)).map((name) => ({ name }));
+      return { keys, list_complete: true, cursor: "", cacheStatus: null, key_count: keys.length } as never;
+    },
+    getWithMetadata: async () => ({ value: null, metadata: null, cacheStatus: null }) as never,
+  } as unknown as KVNamespace;
+}
+
 export const T0 = 1_760_000_000; // фиксированное время для тестов

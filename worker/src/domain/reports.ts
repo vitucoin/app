@@ -62,6 +62,10 @@ export async function listReports(sql: Sql, status: string | null): Promise<Repo
   return sql.all<ReportRow>("SELECT * FROM reports ORDER BY id DESC LIMIT 200");
 }
 
+export async function reportsOf(sql: Sql, accountId: number): Promise<ReportRow[]> {
+  return sql.all<ReportRow>("SELECT * FROM reports WHERE account_id = ? ORDER BY id DESC LIMIT 100", accountId);
+}
+
 export async function reportByNumber(sql: Sql, number: string): Promise<ReportRow | null> {
   const rows = await sql.all<ReportRow>("SELECT * FROM reports WHERE number = ? LIMIT 1", number);
   return rows[0] ?? null;

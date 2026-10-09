@@ -1,0 +1,498 @@
+import { Bot, InlineKeyboard } from "grammy";
+import type { AccountRow, Sql } from "../types";
+import { DomainError } from "../types";
+import type { FlagStore } from "../flags";
+import { allFlags, isModuleOn, setFlag } from "../flags";
+import type { Settings } from "../settings";
+import { setSetting } from "../settings";
+import { nowSec } from "../time";
+import { secureRand } from "../logins";
+import { audit } from "../audit";
+import {
+  assertActive,
+  assertModerator,
+  assertOwner,
+  canRepair,
+} from "../domain/roles";
+import {
+  balanceOf,
+  deleteAccount,
+  findByLogin,
+  findByTgId,
+  freeze,
+  register,
+  setRole,
+  systemAccountId,
+  unfreeze,
+} from "../domain/accounts";
+import { accrue, correct, history, transfer } from "../domain/money";
+import { activateCode, codeActivations, createCode, listCodes } from "../domain/codes";
+import { createTask, listOpenTasks, pendingSubmissions, submitTask } from "../domain/tasks";
+import { createReport, listReports } from "../domain/reports";
+import { checkTransferRate, registerTransfer } from "../ratelimit";
+
+export interface Deps {
+  sql: Sql;
+  flags: FlagStore;
+  settings: Settings;
+  rand: () => number;
+}
+
+const caps = (s: Settings) => ({ capMonth: s.capMonth, capDay: s.capDay, capSeason: s.capSeason });
+
+const fmt = (n: number): string => {
+  const mod10 = n % 10;
+  const mod100 = n % 100;
+  if (mod10 === 1 && mod100 !== 11) return `${n} вит`;
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return `${n} вита`;
+  return `${n} витов`;
+};
+
+async function ensureUser(deps: Deps, tgId: number, nick: string | null, tgUsername: string | null): Promise<AccountRow> {
+  const existing = await findByTgId(deps.sql, tgId);
+  if (existing) return assertActive(existing);
+  if (!(await isModuleOn(deps.flags, "signup"))) throw new DomainError("регистрация временно закрыта: идут технические работы");
+  return register(deps.sql, deps.settings, deps.rand, { tgId, nick, tgUsername }, nowSec());
+}
+
+/** Мастер состояний для пошаговых команд: хранится в KV по chat_id. */
+interface WizardState {
+  kind: "send" | "report" | "task";
+  step: number;
+  data: Record<string, string>;
+}
+
+const wizKey = (chatId: number) => `wiz:${chatId}`;
+
+async function wizGet(flags: FlagStore, chatId: number): Promise<WizardState | null> {
+  const raw = await flags.get(wizKey(chatId));
+  return raw ? (JSON.parse(raw) as WizardState) : null;
+}
+async function wizPut(flags: FlagStore, chatId: number, st: WizardState): Promise<void> {
+  await flags.put(wizKey(chatId), JSON.stringify(st), 900);
+}
+async function wizDrop(flags: FlagStore, chatId: number): Promise<void> {
+  await flags.delete(wizKey(chatId));
+}
+
+export function registerHandlers(bot: Bot, deps: Deps): void {
+  const { sql, flags, settings } = deps;
+
+  bot.command("start", async (ctx) => {
+    const from = ctx.from;
+    if (!from) return;
+    const ts = nowSec();
+    const acc = await ensureUser(deps, from.id, from.first_name ?? null, from.username ?? null);
+    const startParam = ctx.match?.toString().trim();
+    if (startParam && (await isModuleOn(flags, "promo"))) {
+      const r = await activateCode(sql, { ...caps(settings), qrOldPercent: settings.qrOldPercent, qrUsesPerAccount: settings.qrUsesPerAccount, qrNewUserHours: settings.qrNewUserHours }, { code: startParam, accountId: acc.id, accountCreatedAt: acc.created_at, opId: `start:${from.id}:${startParam}:${ts}` }, ts);
+      if (r.ok) {
+        await ctx.reply(`Добро пожаловать! Ваш логин: ${acc.login}\nКод активирован: +${fmt(r.amount)}${r.isNewUser ? "" : " (для зарегистрированных)"}`);
+        return;
+      }
+      await ctx.reply(`Добро пожаловать! Ваш логин: ${acc.login}\nКод не сработал: ${r.reason}`);
+      return;
+    }
+    await ctx.reply(`Добро пожаловать! Ваш логин: ${acc.login}\nОн нужен, чтобы вам переводили виты. Баланс: ${fmt(await balanceOf(sql, acc.id))}`);
+  });
+
+  bot.command("me", async (ctx) => {
+    const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
+    if (!acc) return ctx.reply("Сначала /start");
+    await ctx.reply(`Логин: ${acc.login}\nНик: ${acc.nick ?? "—"}\nРоль: ${acc.role}${acc.is_duty ? " (дежурный)" : ""}\nБаланс: ${fmt(await balanceOf(sql, acc.id))}`);
+  });
+
+  bot.command("balance", async (ctx) => {
+    const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
+    if (!acc) return ctx.reply("Сначала /start");
+    await ctx.reply(fmt(await balanceOf(sql, acc.id)));
+  });
+
+  bot.command("history", async (ctx) => {
+    const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
+    if (!acc) return ctx.reply("Сначала /start");
+    const rows = await history(sql, acc.id, 10);
+    if (!rows.length) return ctx.reply("Операций пока нет");
+    const lines = rows.map((r) => `${r.direction === "in" ? "+" : "−"}${fmt(r.amount)} · ${r.kind}${r.reason ? ` · ${r.reason}` : ""} · #${r.id}`);
+    await ctx.reply(lines.join("\n"));
+  });
+
+  bot.command("send", async (ctx) => {
+    const from = ctx.from;
+    if (!from) return;
+    const acc = await findByTgId(sql, from.id);
+    if (!acc) return ctx.reply("Сначала /start");
+    const parts = (ctx.match?.toString() ?? "").trim().split(/\s+/).filter(Boolean);
+    if (parts.length < 2) {
+      await wizPut(flags, from.id, { kind: "send", step: 0, data: {} });
+      return ctx.reply("Формат: /send ЛОГИН СУММА\nИли напишите логин получателя следующим сообщением.");
+    }
+    await doTransfer(deps, ctx, acc, parts[0]!, Number(parts[1]));
+  });
+
+  bot.command("promo", async (ctx) => {
+    const from = ctx.from;
+    if (!from) return;
+    const acc = await findByTgId(sql, from.id);
+    if (!acc) return ctx.reply("Сначала /start");
+    if (!(await isModuleOn(flags, "promo"))) return ctx.reply("Активация кодов временно отключена: идут технические работы, ваши виты на месте");
+    const code = (ctx.match?.toString() ?? "").trim();
+    if (!code) return ctx.reply("Формат: /promo КОД");
+    const ts = nowSec();
+    const r = await activateCode(sql, { ...caps(settings), qrOldPercent: settings.qrOldPercent, qrUsesPerAccount: settings.qrUsesPerAccount, qrNewUserHours: settings.qrNewUserHours }, { code, accountId: acc.id, accountCreatedAt: acc.created_at, opId: `promo:${from.id}:${code}:${ts}` }, ts);
+    await ctx.reply(r.ok ? `Код активирован: +${fmt(r.amount)}` : `Код не сработал: ${r.reason}`);
+  });
+
+  bot.command("tasks", async (ctx) => {
+    const rows = await listOpenTasks(sql, nowSec());
+    if (!rows.length) return ctx.reply("Открытых заданий нет");
+    await ctx.reply(rows.map((t) => `#${t.id} ${t.title} — ${fmt(t.price)}${t.slots !== null ? ` (мест: ${t.slots - t.taken_count})` : ""}`).join("\n"));
+  });
+
+  bot.command("report", async (ctx) => {
+    const from = ctx.from;
+    if (!from) return;
+    const acc = await findByTgId(sql, from.id);
+    if (!acc) return ctx.reply("Сначала /start");
+    if (!(await isModuleOn(flags, "reports"))) return ctx.reply("Приём обращений временно отключён");
+    const kb = new InlineKeyboard();
+    settings.reportTags.forEach((tag, i) => {
+      kb.text(tag, `rep_tag:${i}`).row();
+    });
+    await wizPut(flags, from.id, { kind: "report", step: 0, data: {} });
+    await ctx.reply("Выберите тэг обращения:", { reply_markup: kb });
+  });
+
+  bot.callbackQuery(/^rep_tag:(\d+)$/, async (ctx) => {
+    const from = ctx.from;
+    if (!from) return;
+    const idx = Number(ctx.match![1]);
+    const tag = settings.reportTags[idx];
+    if (!tag) return ctx.answerCallbackQuery("неизвестный тэг");
+    await wizPut(flags, from.id, { kind: "report", step: 1, data: { tag } });
+    await ctx.answerCallbackQuery(tag);
+    await ctx.reply("Опишите проблему одним сообщением.");
+  });
+
+  bot.command("help", async (ctx) => {
+    await ctx.reply(
+      [
+        "/start — регистрация",
+        "/me — логин, роль, баланс",
+        "/balance — баланс",
+        "/send ЛОГИН СУММА — перевод",
+        "/history — последние операции",
+        "/promo КОД — активация кода",
+        "/tasks — открытые задания",
+        "/report — обращение в администрацию",
+        "/delme — удалить аккаунт",
+      ].join("\n"),
+    );
+  });
+
+  bot.command("delme", async (ctx) => {
+    const from = ctx.from;
+    if (!from) return;
+    const acc = await findByTgId(sql, from.id);
+    if (!acc) return ctx.reply("Сначала /start");
+    const burn = await systemAccountId(sql, "burn");
+    const burned = await deleteAccount(sql, acc.id, burn, { burnOnDelete: settings.burnOnDelete }, nowSec());
+    await audit(sql, nowSec(), acc.id, "delete_account", acc.id, `burned=${burned}`);
+    await ctx.reply(`Аккаунт удалён. Остаток ${fmt(burned)} сгорел. Строки журнала истории системы сохранены обезличенно.`);
+  });
+
+  // --- административные ---
+
+  bot.command("repair", async (ctx) => {
+    const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
+    if (!acc || !canRepair(acc)) return ctx.reply("недостаточно прав");
+    const arg = (ctx.match?.toString() ?? "").trim().toLowerCase();
+    const on = arg === "on";
+    const off = arg === "off";
+    if (!on && !off) return ctx.reply("Формат: /repair on | /repair off");
+    await setFlag(flags, "readonly", on, settings.repairTimeoutMinutes);
+    await audit(sql, nowSec(), acc.id, on ? "repair_on" : "repair_off", null, null);
+    await ctx.reply(on ? `Аварийный режим включён. Автоснятие через ${settings.repairTimeoutMinutes} мин.` : "Аварийный режим выключен");
+  });
+
+  bot.command("flags", async (ctx) => {
+    const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
+    if (!acc || acc.role !== "owner") return ctx.reply("недостаточно прав");
+    const f = await allFlags(flags);
+    await ctx.reply(Object.entries(f).filter(([, v]) => v).map(([k]) => `${k}: выключен`).join("\n") || "все модули работают");
+  });
+
+  bot.command("flag", async (ctx) => {
+    const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
+    if (!acc || acc.role !== "owner") return ctx.reply("недостаточно прав");
+    const parts = (ctx.match?.toString() ?? "").trim().split(/\s+/);
+    const name = parts[0] as never;
+    const on = parts[1] === "on";
+    if (!parts[0] || (parts[1] !== "on" && parts[1] !== "off")) return ctx.reply("Формат: /flag transfers on|off");
+    await setFlag(flags, name, on, settings.repairTimeoutMinutes);
+    await audit(sql, nowSec(), acc.id, "flag_change", null, `${parts[0]}=${parts[1]}`);
+    await ctx.reply(`модуль ${parts[0]}: ${on ? "выключен" : "включён"}`);
+  });
+
+  bot.command("grant", async (ctx) => {
+    const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
+    if (!acc) return;
+    try {
+      assertOwner(acc);
+    } catch (e) {
+      return ctx.reply((e as Error).message);
+    }
+    const parts = (ctx.match?.toString() ?? "").trim().split(/\s+/);
+    const target = await findByLogin(sql, parts[0] ?? "");
+    const amount = Number(parts[1]);
+    const reason = parts.slice(2).join(" ");
+    if (!target || !Number.isInteger(amount) || amount <= 0 || !reason) return ctx.reply("Формат: /grant ЛОГИН СУММА причина");
+    const r = await accrue(sql, caps(settings), { toId: target.id, amount, kind: "accrual", reason, ref: null, actorId: acc.id, opId: `grant:${acc.id}:${target.id}:${amount}:${nowSec()}` }, nowSec());
+    await ctx.reply(r.ok ? `начислено ${fmt(amount)} → ${target.login}` : `отказ: ${r.reason}`);
+  });
+
+  bot.command("correct", async (ctx) => {
+    const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
+    if (!acc) return;
+    try {
+      assertOwner(acc);
+    } catch (e) {
+      return ctx.reply((e as Error).message);
+    }
+    const parts = (ctx.match?.toString() ?? "").trim().split(/\s+/);
+    const target = await findByLogin(sql, parts[0] ?? "");
+    const amount = Number(parts[1]);
+    const reason = parts.slice(2).join(" ");
+    if (!target || !Number.isInteger(amount) || amount === 0 || !reason) return ctx.reply("Формат: /correct ЛОГИН СУММА(+-) причина");
+    const r = await correct(sql, caps(settings), { accountId: target.id, amount, reason, actorId: acc.id, opId: `corr:${acc.id}:${target.id}:${amount}:${nowSec()}` }, nowSec());
+    await ctx.reply(r.ok ? `корректировка применена` : `отказ: ${r.reason}`);
+  });
+
+  bot.command("code", async (ctx) => {
+    const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
+    if (!acc) return;
+    try {
+      assertOwner(acc);
+    } catch (e) {
+      return ctx.reply((e as Error).message);
+    }
+    const parts = (ctx.match?.toString() ?? "").trim().split(/\s+/);
+    if (parts[0] !== "new") {
+      const rows = await listCodes(sql, acc.id);
+      return ctx.reply(rows.map((c) => `${c.code} ${c.kind} ${fmt(c.value)} ${c.used_count}/${c.max_activations}`).join("\n") || "кодов нет");
+    }
+    const kind = parts[1] as "qr" | "promo";
+    const value = Number(parts[2]);
+    const maxAct = Number(parts[3]);
+    const hours = Number(parts[4]);
+    const label = parts.slice(5).join(" ") || null;
+    if ((kind !== "qr" && kind !== "promo") || !Number.isInteger(value) || value <= 0 || !Number.isInteger(maxAct) || maxAct <= 0 || !Number.isFinite(hours) || hours <= 0) {
+      return ctx.reply("Формат: /code new qr|promo СУММА АКТИВАЦИЙ ЧАСЫ подпись");
+    }
+    const row = await createCode(sql, deps.rand, { kind, value, maxActivations: maxAct, hours, label, createdBy: acc.id }, nowSec());
+    const link = kind === "qr" ? `https://t.me/ViTuCoin_bot?start=${row.code}` : row.code;
+    await ctx.reply(`код ${row.code}\nссылка: ${link}\n${fmt(row.value)}, активаций: ${row.max_activations}, живёт ${hours} ч`);
+  });
+
+  bot.command("codes", async (ctx) => {
+    const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
+    if (!acc || acc.role !== "owner") return ctx.reply("недостаточно прав");
+    const rows = await listCodes(sql, null);
+    if (!rows.length) return ctx.reply("кодов нет");
+    const lines: string[] = [];
+    for (const c of rows.slice(0, 20)) {
+      const acts = await codeActivations(sql, c.id);
+      lines.push(`${c.code} ${c.kind} ${fmt(c.value)} ${c.used_count}/${c.max_activations} активаций: ${acts.length}`);
+    }
+    await ctx.reply(lines.join("\n"));
+  });
+
+  bot.command("task", async (ctx) => {
+    const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
+    if (!acc) return;
+    try {
+      assertModerator(acc);
+    } catch (e) {
+      return ctx.reply((e as Error).message);
+    }
+    const parts = (ctx.match?.toString() ?? "").trim().split(/\s+/);
+    if (parts[0] !== "new") {
+      const rows = await pendingSubmissions(sql);
+      return ctx.reply(rows.map((s) => `#${s.id} задание #${s.task_id} «${s.title}» от acc#${s.account_id} (${s.status})`).join("\n") || "очередь пуста");
+    }
+    await wizPut(flags, ctx.from!.id, { kind: "task", step: 0, data: {} });
+    return ctx.reply("Название задания:");
+  });
+
+  bot.command("queue", async (ctx) => {
+    const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
+    if (!acc) return;
+    try {
+      assertModerator(acc);
+    } catch (e) {
+      return ctx.reply((e as Error).message);
+    }
+    const subs = await pendingSubmissions(sql);
+    const reps = await listReports(sql, "new");
+    const lines = [
+      ...subs.map((s) => `заявка #${s.id}: задание #${s.task_id} «${s.title}», acc#${s.account_id}`),
+      ...reps.map((r) => `жалоба ${r.number} [${r.tag}]: ${r.text ?? ""}`),
+    ];
+    await ctx.reply(lines.join("\n") || "очередь пуста");
+  });
+
+  bot.command("role", async (ctx) => {
+    const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
+    if (!acc) return;
+    try {
+      assertOwner(acc);
+    } catch (e) {
+      return ctx.reply((e as Error).message);
+    }
+    const parts = (ctx.match?.toString() ?? "").trim().split(/\s+/);
+    const target = await findByLogin(sql, parts[0] ?? "");
+    const role = parts[1];
+    const duty = parts[2] === "duty" ? 1 : 0;
+    if (!target || !["owner", "admin", "user"].includes(role ?? "")) return ctx.reply("Формат: /role ЛОГИН owner|admin|user [duty]");
+    await setRole(sql, acc.id, target.id, role!, duty, nowSec());
+    await ctx.reply(`роль ${target.login}: ${role}${duty ? " + дежурный" : ""}`);
+  });
+
+  bot.command("freeze", async (ctx) => {
+    const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
+    if (!acc) return;
+    try {
+      assertModerator(acc);
+    } catch (e) {
+      return ctx.reply((e as Error).message);
+    }
+    const login = (ctx.match?.toString() ?? "").trim();
+    const target = await findByLogin(sql, login);
+    if (!target) return ctx.reply("Формат: /freeze ЛОГИН");
+    if (target.frozen_at !== null) {
+      await unfreeze(sql, acc.id, target.id, nowSec());
+      return ctx.reply(`${target.login} разморожен`);
+    }
+    await freeze(sql, acc.id, target.id, "заморозка модератором", nowSec());
+    await ctx.reply(`${target.login} заморожен`);
+  });
+
+  bot.command("stats", async (ctx) => {
+    const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
+    if (!acc || acc.role !== "owner") return ctx.reply("недостаточно прав");
+    const emitted = (await sql.all<{ t: number }>("SELECT COALESCE(SUM(amount),0) AS t FROM ledger WHERE kind IN ('accrual','bonus')"))[0]!.t;
+    const burned = (await sql.all<{ t: number }>("SELECT COALESCE(SUM(amount),0) AS t FROM ledger WHERE kind = 'burn'"))[0]!.t;
+    const users = (await sql.all<{ n: number }>("SELECT COUNT(*) AS n FROM accounts WHERE kind = 'user' AND deleted_at IS NULL"))[0]!.n;
+    const treasury = await balanceOf(sql, await systemAccountId(sql, "treasury"));
+    await ctx.reply(`участников: ${users}\nэмиссия: ${fmt(emitted)}\nсожжено: ${fmt(burned)}\nказна: ${fmt(treasury)}`);
+  });
+
+  // --- мастера (пошаговые) ---
+
+  bot.on("message:text", async (ctx) => {
+    const from = ctx.from;
+    if (!from || !ctx.message?.text) return;
+    const st = await wizGet(flags, from.id);
+    if (!st) return;
+    const text = ctx.message.text.trim();
+
+    if (st.kind === "send") {
+      if (st.step === 0) {
+        await wizPut(flags, from.id, { kind: "send", step: 1, data: { login: text } });
+        return ctx.reply("Сумма:");
+      }
+      const acc = await findByTgId(sql, from.id);
+      if (!acc) return;
+      await wizDrop(flags, from.id);
+      await doTransfer(deps, ctx, acc, st.data.login!, Number(text));
+      return;
+    }
+
+    if (st.kind === "report") {
+      const acc = await findByTgId(sql, from.id);
+      if (!acc) return;
+      await wizDrop(flags, from.id);
+      const rep = await createReport(sql, { accountId: acc.id, tag: st.data.tag!, text, refKind: null, refId: null }, nowSec());
+      return ctx.reply(`Обращение принято. Номер: ${rep.number}. Ответ придёт сообщением.`);
+    }
+
+    if (st.kind === "task") {
+      const d = st.data;
+      if (st.step === 0) {
+        d.title = text;
+        await wizPut(flags, from.id, { kind: "task", step: 1, data: d });
+        return ctx.reply("Цена в витах:");
+      }
+      if (st.step === 1) {
+        d.price = text;
+        await wizPut(flags, from.id, { kind: "task", step: 2, data: d });
+        return ctx.reply("Категория: small / medium / large");
+      }
+      if (st.step === 2) {
+        d.category = text;
+        await wizPut(flags, from.id, { kind: "task", step: 3, data: d });
+        return ctx.reply("Подтверждение: none / optional / required");
+      }
+      if (st.step === 3) {
+        d.proof = text;
+        await wizPut(flags, from.id, { kind: "task", step: 4, data: d });
+        return ctx.reply("Число мест (число или «-» если без ограничения):");
+      }
+      const acc = await findByTgId(sql, from.id);
+      if (!acc) return;
+      await wizDrop(flags, from.id);
+      const ranges = { small: settings.taskPriceSmall, medium: settings.taskPriceMedium, large: settings.taskPriceLarge };
+      try {
+        const t = await createTask(sql, ranges, {
+          title: d.title!,
+          description: null,
+          price: Number(d.price),
+          category: d.category as never,
+          proof: d.proof as never,
+          slots: text === "-" ? null : Number(text),
+          expiresAt: null,
+          createdBy: acc.id,
+        }, nowSec());
+        return ctx.reply(`Задание #${t.id} создано: ${t.title}, ${fmt(t.price)}`);
+      } catch (e) {
+        return ctx.reply(`Не удалось создать задание: ${(e as Error).message}`);
+      }
+    }
+  });
+}
+
+async function doTransfer(
+  deps: Deps,
+  ctx: { reply: (t: string) => Promise<unknown> },
+  acc: AccountRow,
+  login: string,
+  amount: number,
+): Promise<void> {
+  const { sql, flags, settings } = deps;
+  if (!(await isModuleOn(flags, "transfers"))) {
+    return void (await ctx.reply("Переводы временно отключены: идут технические работы, ваши виты на месте"));
+  }
+  const target = await findByLogin(sql, login);
+  if (!target || target.deleted_at !== null) return void (await ctx.reply("Получатель не найден по логину"));
+  try {
+    assertActive(target);
+  } catch (e) {
+    return void (await ctx.reply((e as Error).message));
+  }
+  if (!Number.isInteger(amount) || amount < settings.transferMin) return void (await ctx.reply(`Сумма — целое число не меньше ${settings.transferMin}`));
+
+  const ts = nowSec();
+  const rate = await checkTransferRate(flags, settings, acc.id, target.id, ts);
+  if (!rate.ok) return void (await ctx.reply(rate.reason));
+
+  const opId = `tr:${acc.id}:${target.id}:${amount}:${ts}:${Math.floor(Math.random() * 1e9)}`;
+  try {
+    await transfer(sql, { fromId: acc.id, toId: target.id, amount }, opId, ts);
+  } catch (e) {
+    if (e instanceof DomainError) return void (await ctx.reply(e.message));
+    if (/insufficient funds/.test(String((e as Error).message ?? e))) return void (await ctx.reply("Недостаточно витов"));
+    throw e;
+  }
+  await registerTransfer(flags, settings, acc.id, target.id, ts);
+  await ctx.reply(`Переведено ${fmt(amount)} → ${target.login}. Остаток: ${fmt(await balanceOf(sql, acc.id))}`);
+}

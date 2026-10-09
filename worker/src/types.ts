@@ -48,8 +48,15 @@ export class DbError extends Error {
   }
 }
 
-/** Ошибка домена: сообщение можно показать пользователю. */
-export class DomainError extends Error {}
+/** Ошибка домена: сообщение можно показать пользователю. status — HTTP-код ответа API. */
+export class DomainError extends Error {
+  constructor(
+    message: string,
+    readonly status: number = 400,
+  ) {
+    super(message);
+  }
+}
 
 export interface AccountRow {
   id: number;

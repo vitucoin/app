@@ -3,6 +3,9 @@ main = "src/index.ts"
 compatibility_date = "2026-09-01"
 workers_dev = true
 
+[triggers]
+crons = ["*/10 * * * *"]
+
 # Ключи верхнего уровня — строго до первой таблицы [[...]] (урок TOML-парсера).
 
 [[d1_databases]]
