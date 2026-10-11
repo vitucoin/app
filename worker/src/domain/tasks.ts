@@ -157,11 +157,22 @@ export async function reviewSubmission(
   }
 
   const results = await sql.batch([
-    { sql: "UPDATE task_submissions SET status = 'approved', reviewed_by = ?, reviewed_at = ? WHERE id = ? AND status = 'pending'", params: [input.reviewerId, ts, input.submissionId] },
+    {
+      sql: `UPDATE task_submissions SET status = 'approved', reviewed_by = ?, reviewed_at = ?
+            WHERE id = ? AND status = 'pending'
+              AND EXISTS (SELECT 1 FROM tasks WHERE id = ? AND status = 'open' AND (slots IS NULL OR taken_count < slots))`,
+      params: [input.reviewerId, ts, input.submissionId, sub.task_id],
+    },
+    {
+      sql: `UPDATE tasks SET taken_count = taken_count + 1,
+                   status = CASE WHEN slots IS NOT NULL AND taken_count + 1 >= slots THEN 'closed' ELSE status END
+            WHERE id = ? AND status = 'open' AND (slots IS NULL OR taken_count < slots)`,
+      params: [sub.task_id],
+    },
     { sql: "INSERT INTO task_reward_queue (submission_id, status, created_at) VALUES (?, 'pending', ?)", params: [input.submissionId, ts] },
     { sql: "INSERT INTO audit_log (ts, actor_id, action, target_id, detail) VALUES (?, ?, 'review', ?, ?)", params: [ts, input.reviewerId, input.submissionId, `approved task=${task.id} price=${task.price}; reward queued`] },
   ]);
-  if (results[0]?.changes !== 1) return { ok: false, reason: "заявка уже разобрана или места закончились" };
+  if (results[0]?.changes !== 1 || results[1]?.changes !== 1) return { ok: false, reason: "заявка уже разобрана или места закончились" };
   return { ok: true };
 }
 
