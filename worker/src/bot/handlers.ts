@@ -32,6 +32,7 @@ import { activateCode, codeActivations, createCode, listCodes } from "../domain/
 import { createTask, listOpenTasks, pendingSubmissions, pendingTaskRewards, reviewSubmission, submitTask, grantApprovedTaskReward } from "../domain/tasks";
 import { answerReport, claimReport, closeReport, createReport, listReports } from "../domain/reports";
 import { checkTransferRate, registerTransfer } from "../ratelimit";
+import { telegramCreditNotifier } from "../notifications";
 
 export interface Deps {
   sql: Sql;
@@ -39,6 +40,7 @@ export interface Deps {
   settings: Settings;
   rand: () => number;
   testMode: boolean;
+  botToken?: string;
 }
 
 const caps = (s: Settings) => ({ capMonth: s.capMonth, capDay: s.capDay, capSeason: s.capSeason });
@@ -142,7 +144,7 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     const code = (ctx.match?.toString() ?? "").trim();
     if (!code) return ctx.reply("Формат: /promo КОД");
     const ts = nowSec();
-    const r = await activateCode(sql, { ...caps(settings), qrOldPercent: settings.qrOldPercent, qrUsesPerAccount: settings.qrUsesPerAccount, qrNewUserHours: settings.qrNewUserHours }, { code, accountId: acc.id, accountCreatedAt: acc.created_at, opId: `promo:${from.id}:${code}:${ts}` }, ts);
+    const r = await activateCode(sql, { ...caps(settings), qrOldPercent: settings.qrOldPercent, qrUsesPerAccount: settings.qrUsesPerAccount, qrNewUserHours: settings.qrNewUserHours }, { code, accountId: acc.id, accountCreatedAt: acc.created_at, opId: `promo:${from.id}:${code}:${ts}` }, ts, deps.botToken ? telegramCreditNotifier(sql, deps.botToken) : undefined);
     await ctx.reply(r.ok ? `Код активирован: +${fmt(r.amount)}` : `Код не сработал: ${r.reason}`);
   });
 
@@ -694,7 +696,7 @@ async function doTransfer(
 
   const opId = `tr:${acc.id}:${target.id}:${amount}:${ts}:${Math.floor(Math.random() * 1e9)}`;
   try {
-    await transfer(sql, { fromId: acc.id, toId: target.id, amount }, opId, ts);
+    await transfer(sql, { fromId: acc.id, toId: target.id, amount }, opId, ts, deps.botToken ? telegramCreditNotifier(sql, deps.botToken) : undefined);
   } catch (e) {
     if (e instanceof DomainError) return void (await ctx.reply(e.message));
     if (/insufficient funds/.test(String((e as Error).message ?? e))) return void (await ctx.reply("Недостаточно витов"));
