@@ -14,6 +14,8 @@ import { createTask, listOpenTasks, pendingSubmissions, reviewSubmission, submit
 import { answerReport, createReport, listReports, reportsOf } from "../domain/reports";
 import { checkTransferRate, registerTransfer } from "../ratelimit";
 import { audit } from "../audit";
+import QRCode from "qrcode";
+import { telegramCreditNotifier } from "../notifications";
 
 export interface ApiDeps {
   sql: Sql;
@@ -128,7 +130,7 @@ export function buildApi(deps: ApiDeps): Hono {
     const rate = await checkTransferRate(flags, settings, acc.id, target.id, ts);
     if (!rate.ok) throw new DomainError(rate.reason);
     const opId = `api:tr:${acc.id}:${target.id}:${amount}:${ts}:${Math.floor(Math.random() * 1e9)}`;
-    await transfer(sql, { fromId: acc.id, toId: target.id, amount }, opId, ts);
+    await transfer(sql, { fromId: acc.id, toId: target.id, amount }, opId, ts, telegramCreditNotifier(sql, deps.botToken));
     await registerTransfer(flags, settings, acc.id, target.id, ts);
     return { ok: true, balance: await balanceOf(sql, acc.id) };
   }));
@@ -136,7 +138,7 @@ export function buildApi(deps: ApiDeps): Hono {
   app.post("/api/promo", withUser(async ({ sql, flags, settings, acc, ts }, body) => {
     if (!(await isModuleOn(flags, "promo"))) throw new DomainError("активация кодов временно отключена");
     const code = String(body.code ?? "");
-    const r = await activateCode(sql, { ...caps(settings), qrOldPercent: settings.qrOldPercent, qrUsesPerAccount: settings.qrUsesPerAccount, qrNewUserHours: settings.qrNewUserHours }, { code, accountId: acc.id, accountCreatedAt: acc.created_at, opId: `api:promo:${acc.id}:${code}:${ts}` }, ts);
+    const r = await activateCode(sql, { ...caps(settings), qrOldPercent: settings.qrOldPercent, qrUsesPerAccount: settings.qrUsesPerAccount, qrNewUserHours: settings.qrNewUserHours }, { code, accountId: acc.id, accountCreatedAt: acc.created_at, opId: `api:promo:${acc.id}:${code}:${ts}` }, ts, telegramCreditNotifier(sql, deps.botToken));
     if (!r.ok) throw new DomainError(r.reason);
     return { ok: true, amount: r.amount };
   }));
@@ -170,7 +172,7 @@ export function buildApi(deps: ApiDeps): Hono {
   app.get("/api/admin/submissions", withAdmin(async ({ sql }) => ({ items: await pendingSubmissions(sql) })));
 
   app.post("/api/admin/submissions/:id/review", withAdmin(async ({ sql, acc, ts }, body, params) => {
-    const r = await reviewSubmission(sql, caps(deps.settings), { submissionId: Number(params.id), approve: body.approve === true, rejectReason: (body.reject_reason as string) ?? null, reviewerId: acc.id, opId: `api:rv:${acc.id}:${params.id}:${ts}` }, ts);
+    const r = await reviewSubmission(sql, caps(deps.settings), { submissionId: Number(params.id), approve: body.approve === true, rejectReason: (body.reject_reason as string) ?? null, reviewerId: acc.id, opId: `api:rv:${acc.id}:${params.id}:${ts}` }, ts, telegramCreditNotifier(sql, deps.botToken));
     if (!r.ok) throw new DomainError(r.reason);
     return { ok: true };
   }));
@@ -194,7 +196,7 @@ export function buildApi(deps: ApiDeps): Hono {
   app.get("/api/admin/codes", withAdmin(async ({ sql, acc }, body, params, query) => ({ items: await listCodes(sql, query.all === "true" ? null : acc.id) })));
 
   app.post("/api/admin/codes", withAdmin(async ({ sql, acc, ts, rand }, body) => {
-    assertOwner(acc);
+    if (acc.role !== "owner" && acc.role !== "admin") throw new DomainError("недостаточно прав: генерация кодов доступна владельцу и администратору", 403);
     if (!(await isModuleOn(deps.flags, "promo"))) throw new DomainError("модуль кодов отключён");
     const row = await createCode(sql, rand, {
       kind: body.kind === "qr" ? "qr" : "promo",
@@ -204,7 +206,8 @@ export function buildApi(deps: ApiDeps): Hono {
       label: (body.label as string) ?? null,
       createdBy: acc.id,
     }, ts);
-    return { ok: true, code: row.code, link: row.kind === "qr" ? `https://t.me/ViTuCoin_bot?start=${row.code}` : null };
+    const link = row.kind === "qr" ? `https://t.me/ViTuCoin_bot?start=${row.code}` : null;
+    return { ok: true, code: row.code, link, qr_svg: row.kind === "qr" ? await QRCode.toString(link!, { type: "svg" }) : null };
   }));
 
   app.get("/api/admin/codes/:id/activations", withAdmin(async ({ sql }, body, params) => ({ items: await codeActivations(sql, Number(params.id)) })));
@@ -254,7 +257,7 @@ export function buildApi(deps: ApiDeps): Hono {
     const amount = Number(body.amount);
     const reason = String(body.reason ?? "");
     if (!Number.isInteger(amount) || amount <= 0 || !reason) throw new DomainError("нужны целая положительная сумма и причина");
-    const r = await accrue(sql, caps(settings), { toId: target.id, amount, kind: "accrual", reason, ref: null, actorId: acc.id, opId: `api:grant:${acc.id}:${target.id}:${amount}:${ts}` }, ts);
+    const r = await accrue(sql, caps(settings), { toId: target.id, amount, kind: "accrual", reason, ref: null, actorId: acc.id, opId: `api:grant:${acc.id}:${target.id}:${amount}:${ts}` }, ts, telegramCreditNotifier(sql, deps.botToken));
     if (!r.ok) throw new DomainError(r.reason);
     return { ok: true };
   }));
@@ -263,7 +266,8 @@ export function buildApi(deps: ApiDeps): Hono {
     assertOwner(acc);
     const target = await findByLogin(sql, String(body.login ?? ""));
     if (!target) throw new DomainError("участник не найден");
-    const r = await correct(sql, caps(settings), { accountId: target.id, amount: Number(body.amount), reason: String(body.reason ?? ""), actorId: acc.id, opId: `api:corr:${acc.id}:${target.id}:${ts}` }, ts);
+    const amount = Number(body.amount);
+    const r = await correct(sql, caps(settings), { accountId: target.id, amount, reason: String(body.reason ?? ""), actorId: acc.id, opId: `api:corr:${acc.id}:${target.id}:${ts}` }, ts, amount > 0 ? telegramCreditNotifier(sql, deps.botToken) : undefined);
     if (!r.ok) throw new DomainError(r.reason);
     return { ok: true };
   }));

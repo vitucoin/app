@@ -1,4 +1,5 @@
-import { Bot, InlineKeyboard } from "grammy";
+import { Bot, InlineKeyboard, InputFile } from "grammy";
+import QRCode from "qrcode";
 import type { AccountRow, Sql } from "../types";
 import { DomainError } from "../types";
 import type { FlagStore } from "../flags";
@@ -32,6 +33,7 @@ import { activateCode, codeActivations, createCode, listCodes } from "../domain/
 import { createTask, listOpenTasks, pendingSubmissions, submitTask } from "../domain/tasks";
 import { createReport, listReports } from "../domain/reports";
 import { checkTransferRate, registerTransfer } from "../ratelimit";
+import { telegramCreditNotifier } from "../notifications";
 
 export interface Deps {
   sql: Sql;
@@ -39,6 +41,7 @@ export interface Deps {
   settings: Settings;
   rand: () => number;
   testMode: boolean;
+  botToken: string;
 }
 
 const caps = (s: Settings) => ({ capMonth: s.capMonth, capDay: s.capDay, capSeason: s.capSeason });
@@ -88,7 +91,7 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     const acc = await ensureUser(deps, from.id, from.first_name ?? null, from.username ?? null);
     const startParam = ctx.match?.toString().trim();
     if (startParam && (await isModuleOn(flags, "promo"))) {
-      const r = await activateCode(sql, { ...caps(settings), qrOldPercent: settings.qrOldPercent, qrUsesPerAccount: settings.qrUsesPerAccount, qrNewUserHours: settings.qrNewUserHours }, { code: startParam, accountId: acc.id, accountCreatedAt: acc.created_at, opId: `start:${from.id}:${startParam}:${ts}` }, ts);
+      const r = await activateCode(sql, { ...caps(settings), qrOldPercent: settings.qrOldPercent, qrUsesPerAccount: settings.qrUsesPerAccount, qrNewUserHours: settings.qrNewUserHours }, { code: startParam, accountId: acc.id, accountCreatedAt: acc.created_at, opId: `start:${from.id}:${startParam}:${ts}` }, ts, telegramCreditNotifier(sql, deps.botToken));
       if (r.ok) {
         await ctx.reply(`Добро пожаловать! Ваш логин: ${acc.login}\nКод активирован: +${fmt(r.amount)}${r.isNewUser ? "" : " (для зарегистрированных)"}`);
         return;
@@ -142,7 +145,7 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     const code = (ctx.match?.toString() ?? "").trim();
     if (!code) return ctx.reply("Формат: /promo КОД");
     const ts = nowSec();
-    const r = await activateCode(sql, { ...caps(settings), qrOldPercent: settings.qrOldPercent, qrUsesPerAccount: settings.qrUsesPerAccount, qrNewUserHours: settings.qrNewUserHours }, { code, accountId: acc.id, accountCreatedAt: acc.created_at, opId: `promo:${from.id}:${code}:${ts}` }, ts);
+    const r = await activateCode(sql, { ...caps(settings), qrOldPercent: settings.qrOldPercent, qrUsesPerAccount: settings.qrUsesPerAccount, qrNewUserHours: settings.qrNewUserHours }, { code, accountId: acc.id, accountCreatedAt: acc.created_at, opId: `promo:${from.id}:${code}:${ts}` }, ts, telegramCreditNotifier(sql, deps.botToken));
     await ctx.reply(r.ok ? `Код активирован: +${fmt(r.amount)}` : `Код не сработал: ${r.reason}`);
   });
 
@@ -250,7 +253,7 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     const amount = Number(parts[1]);
     const reason = parts.slice(2).join(" ");
     if (!target || !Number.isInteger(amount) || amount <= 0 || !reason) return ctx.reply("Формат: /grant ЛОГИН СУММА причина");
-    const r = await accrue(sql, caps(settings), { toId: target.id, amount, kind: "accrual", reason, ref: null, actorId: acc.id, opId: `grant:${acc.id}:${target.id}:${amount}:${nowSec()}` }, nowSec());
+    const r = await accrue(sql, caps(settings), { toId: target.id, amount, kind: "accrual", reason, ref: null, actorId: acc.id, opId: `grant:${acc.id}:${target.id}:${amount}:${nowSec()}` }, nowSec(), telegramCreditNotifier(sql, deps.botToken));
     await ctx.reply(r.ok ? `начислено ${fmt(amount)} → ${target.login}` : `отказ: ${r.reason}`);
   });
 
@@ -267,7 +270,7 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     const amount = Number(parts[1]);
     const reason = parts.slice(2).join(" ");
     if (!target || !Number.isInteger(amount) || amount === 0 || !reason) return ctx.reply("Формат: /correct ЛОГИН СУММА(+-) причина");
-    const r = await correct(sql, caps(settings), { accountId: target.id, amount, reason, actorId: acc.id, opId: `corr:${acc.id}:${target.id}:${amount}:${nowSec()}` }, nowSec());
+    const r = await correct(sql, caps(settings), { accountId: target.id, amount, reason, actorId: acc.id, opId: `corr:${acc.id}:${target.id}:${amount}:${nowSec()}` }, nowSec(), telegramCreditNotifier(sql, deps.botToken));
     await ctx.reply(r.ok ? `корректировка применена` : `отказ: ${r.reason}`);
   });
 
@@ -284,11 +287,7 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
   bot.command("code", async (ctx) => {
     const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
     if (!acc) return;
-    try {
-      assertOwner(acc);
-    } catch (e) {
-      return ctx.reply((e as Error).message);
-    }
+    if (acc.role !== "owner" && acc.role !== "admin") return ctx.reply("недостаточно прав");
     const parts = (ctx.match?.toString() ?? "").trim().split(/\s+/);
     if (parts[0] !== "new") {
       const rows = await listCodes(sql, acc.id);
@@ -305,6 +304,10 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     const row = await createCode(sql, deps.rand, { kind, value, maxActivations: maxAct, hours, label, createdBy: acc.id }, nowSec());
     const link = kind === "qr" ? `https://t.me/ViTuCoin_bot?start=${row.code}` : row.code;
     await ctx.reply(`код ${row.code}\nссылка: ${link}\n${fmt(row.value)}, активаций: ${row.max_activations}, живёт ${hours} ч`);
+    if (kind === "qr") {
+      const svg = await QRCode.toString(link, { type: "svg" });
+      await ctx.replyWithDocument(new InputFile(new TextEncoder().encode(svg), `${row.code}.svg`));
+    }
   });
 
   bot.command("codes", async (ctx) => {
@@ -500,7 +503,7 @@ async function doTransfer(
 
   const opId = `tr:${acc.id}:${target.id}:${amount}:${ts}:${Math.floor(Math.random() * 1e9)}`;
   try {
-    await transfer(sql, { fromId: acc.id, toId: target.id, amount }, opId, ts);
+    await transfer(sql, { fromId: acc.id, toId: target.id, amount }, opId, ts, telegramCreditNotifier(sql, deps.botToken));
   } catch (e) {
     if (e instanceof DomainError) return void (await ctx.reply(e.message));
     if (/insufficient funds/.test(String((e as Error).message ?? e))) return void (await ctx.reply("Недостаточно витов"));

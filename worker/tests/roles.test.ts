@@ -60,6 +60,26 @@ describe("роли на границе API", () => {
     expect(await balanceOf(sql, user.id)).toBe(100);
   });
 
+  it("админ может создать promo-код, но не может сделать ручное начисление", async () => {
+    const { sql, api, admin, user } = await setup();
+    const code = await asUser(api, tg(admin), "/api/admin/codes", "POST", { kind: "promo", value: 25, max_activations: 2, hours: 4, label: "квиз" });
+    expect(code.status).toBe(200);
+    const body = await code.json() as { code: string };
+    expect(body.code).toMatch(/^[A-Z0-9]{8}$/);
+    const grant = await asUser(api, tg(admin), "/api/admin/grant", "POST", { login: user.login, amount: 25, reason: "ручное" });
+    expect(grant.status).toBe(403);
+  });
+
+  it("админ может создать QR-код без внешнего QR-сервиса", async () => {
+    const { api, admin } = await setup();
+    const response = await asUser(api, tg(admin), "/api/admin/codes", "POST", { kind: "qr", value: 25, max_activations: 2, hours: 4, label: "стенд" });
+    expect(response.status).toBe(200);
+    const body = await response.json() as { link: string; qr_svg: string };
+    expect(body.link).toContain("https://t.me/");
+    expect(body.qr_svg).toContain("<svg");
+    expect(body.qr_svg).toContain("<path");
+  });
+
   it("обычный участник не видит админку: 403", async () => {
     const { api, user } = await setup();
     const r = await asUser(api, tg(user), "/api/admin/reports");

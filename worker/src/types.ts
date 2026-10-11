@@ -23,6 +23,8 @@ export interface Sql {
   batch(stmts: Stmt[]): Promise<SqlResult[]>;
 }
 
+export type CreditNotifier = (accountId: number, amount: number, reason: string) => Promise<void>;
+
 export function d1Sql(db: D1Database): Sql {
   return {
     async all<T>(sql: string, ...params: unknown[]) {

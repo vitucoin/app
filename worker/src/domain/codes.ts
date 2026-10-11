@@ -1,4 +1,4 @@
-import type { Sql } from "../types";
+import type { CreditNotifier, Sql } from "../types";
 import { DomainError } from "../types";
 import { generateCode } from "../logins";
 import { audit } from "../audit";
@@ -74,6 +74,7 @@ export async function activateCode(
   opts: ActivateOpts,
   input: { code: string; accountId: number; accountCreatedAt: number; opId: string },
   ts: number,
+  notify?: CreditNotifier,
 ): Promise<ActivateResult> {
   const code = input.code.trim().toUpperCase();
 
@@ -149,6 +150,7 @@ export async function activateCode(
       ts,
     ),
   ]);
+  if (notify) await notify(input.accountId, amount, `код ${row.code}${row.label ? ` (${row.label})` : ""}`);
   return { ok: true, amount, isNewUser };
 }
 

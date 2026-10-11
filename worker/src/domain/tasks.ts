@@ -1,4 +1,4 @@
-import type { Sql } from "../types";
+import type { CreditNotifier, Sql } from "../types";
 import { DomainError } from "../types";
 import { accrueChecks, accrueStmts } from "./money";
 import type { AccrualOpts } from "./money";
@@ -119,6 +119,7 @@ export async function reviewSubmission(
   opts: AccrualOpts,
   input: { submissionId: number; approve: boolean; rejectReason: string | null; reviewerId: number; opId: string },
   ts: number,
+  notify?: CreditNotifier,
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
   const subs = await sql.all<SubmissionRow>("SELECT * FROM task_submissions WHERE id = ? LIMIT 1", input.submissionId);
   const sub = subs[0];
@@ -172,6 +173,7 @@ export async function reviewSubmission(
       params: [ts, input.reviewerId, input.submissionId, `approved task=${task.id} price=${task.price}`],
     },
   ]);
+  if (notify) await notify(sub.account_id, task.price, `задание «${task.title}»`);
   return { ok: true };
 }
 

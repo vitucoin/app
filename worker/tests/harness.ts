@@ -10,7 +10,7 @@ import type { Sql, SqlResult, Stmt } from "../src/types";
  */
 export function makeSql(): Sql {
   const db = new DatabaseSync(":memory:");
-  const migration = readFileSync(fileURLToPath(new URL("../migrations/0001_init.sql", import.meta.url)), "utf8");
+  const migration = readFileSync(fileURLToPath(String(new URL("../migrations/0001_init.sql", import.meta.url))), "utf8");
   db.exec(migration);
 
   const run = (sql: string, params: unknown[]): SqlResult => {

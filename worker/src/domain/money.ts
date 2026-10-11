@@ -1,4 +1,4 @@
-import type { LedgerRow, Sql, Stmt } from "../types";
+import type { CreditNotifier, LedgerRow, Sql, Stmt } from "../types";
 import { DomainError } from "../types";
 import { balanceOf } from "./accounts";
 import { dayKey, monthKey } from "../time";
@@ -25,7 +25,7 @@ export interface TransferResult {
  * в истории каждого участника (обе строки матчатся по from_id/to_id), а сверка
  * целостности считала бы сумму вдвое. Одна строка сохраняет все инварианты.
  */
-export async function transfer(sql: Sql, input: TransferInput, opId: string, ts: number): Promise<TransferResult> {
+export async function transfer(sql: Sql, input: TransferInput, opId: string, ts: number, notify?: CreditNotifier): Promise<TransferResult> {
   if (!Number.isInteger(input.amount) || input.amount <= 0) throw new DomainError("сумма должна быть целым положительным числом");
   if (input.fromId === input.toId) throw new DomainError("нельзя перевести самому себе");
 
@@ -38,6 +38,7 @@ export async function transfer(sql: Sql, input: TransferInput, opId: string, ts:
     { sql: "UPDATE balances SET balance = balance - ?, updated_at = ? WHERE account_id = ?", params: [input.amount, ts, input.fromId] },
     { sql: "UPDATE balances SET balance = balance + ?, updated_at = ? WHERE account_id = ?", params: [input.amount, ts, input.toId] },
   ]);
+  if (notify) await notify(input.toId, input.amount, input.reason ?? "перевод");
   return { opId, ledgerIds: [0, 0] };
 }
 
@@ -123,11 +124,13 @@ export async function accrue(
   opts: AccrualOpts,
   input: AccrualInput,
   ts: number,
+  notify?: CreditNotifier,
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
   if (!Number.isInteger(input.amount) || input.amount <= 0) throw new DomainError("сумма должна быть целым положительным числом");
   const checks = await accrueChecks(sql, opts, input.toId, input.amount, ts);
   if (!checks.ok) return checks;
   await sql.batch(accrueStmts(input, ts));
+  if (notify) await notify(input.toId, input.amount, input.reason ?? "начисление");
   return { ok: true };
 }
 
@@ -143,6 +146,7 @@ export async function correct(
   opts: AccrualOpts,
   input: { accountId: number; amount: number; reason: string; actorId: number; opId: string },
   ts: number,
+  notify?: CreditNotifier,
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
   if (!Number.isInteger(input.amount) || input.amount === 0) throw new DomainError("сумма корректировки — целое, не ноль");
   if (input.amount > 0) {
@@ -156,6 +160,7 @@ export async function correct(
       opId: input.opId,
     }, ts);
     if (!r.ok) return r;
+    if (notify) await notify(input.accountId, input.amount, input.reason);
     await audit(sql, ts, input.actorId, "correction", input.accountId, `+${input.amount} ${input.reason}`);
     return { ok: true };
   }
