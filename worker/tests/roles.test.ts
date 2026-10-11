@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { makeSql, seededRand, T0 } from "./harness";
 import { ensureSystemAccounts, register, setRole } from "../src/domain/accounts";
-import { assertOwner, assertModerator, canRepair, isModerator } from "../src/domain/roles";
+import { assertOwner, assertModerator, canRepair, isModerator, canUseTestGrant } from "../src/domain/roles";
 import { DomainError } from "../src/types";
 import { DEFAULT_SETTINGS } from "../src/settings";
 import { memFlagStore } from "../src/flags";
@@ -77,6 +77,18 @@ describe("роли на границе API", () => {
 });
 
 describe("роли как функции", () => {
+  it("владелец определяется по фиксированному Telegram ID", async () => {
+    const sql = makeSql();
+    const owner = await register(sql, DEFAULT_SETTINGS, seededRand(3), { tgId: 673947355, nick: "Ilya", tgUsername: "ilya" }, T0);
+    expect(owner.role).toBe("owner");
+  });
+
+  it("произвольное начисление разрешено только owner тестового бота", () => {
+    expect(canUseTestGrant({ role: "owner" } as never, true)).toBe(true);
+    expect(canUseTestGrant({ role: "owner" } as never, false)).toBe(false);
+    expect(canUseTestGrant({ role: "admin" } as never, true)).toBe(false);
+  });
+
   it("дежурный умеет только рубильник", async () => {
     const { sql, owner, user } = await setup();
     await setRole(sql, owner.id, user.id, "user", 1, T0);

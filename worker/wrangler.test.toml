@@ -1,0 +1,20 @@
+name = "vitucoin-test"
+main = "src/index.ts"
+compatibility_date = "2026-09-01"
+workers_dev = true
+
+[vars]
+TEST_MODE = "true"
+
+[triggers]
+crons = ["*/10 * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "vitucoin-test"
+database_id = "1b49cc21-0402-4506-9b38-9320d9689380"
+migrations_dir = "migrations"
+
+[[kv_namespaces]]
+binding = "KV"
+id = "1c1fb58bc29d46239798a61c1202e766"

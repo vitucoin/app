@@ -51,6 +51,7 @@ export default {
         { command: "tasks", description: "задания" },
         { command: "report", description: "обращение" },
         { command: "help", description: "справка" },
+        ...(env.TEST_MODE === "true" ? [{ command: "testgrant", description: "тестово начислить себе" }] : []),
       ]);
       return Response.json({ ok: true, bot: me.username });
     }
@@ -71,7 +72,7 @@ export default {
       }
 
       const bot = makeBot(env);
-      registerHandlers(bot, { sql, flags, settings, rand: secureRand() });
+      registerHandlers(bot, { sql, flags, settings, rand: secureRand(), testMode: env.TEST_MODE === "true" });
       // webhookCallback в grammy зовёт bot.handleUpdate напрямую, минуя bot.catch:
       // ошибка отправки (чат заблокирован и т.п.) вылетела бы в 500, и Telegram
       // повторил бы апдейт. Апдейт уже учтён в ops, поэтому отвечаем 200.

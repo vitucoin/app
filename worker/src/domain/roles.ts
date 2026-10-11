@@ -15,6 +15,10 @@ export function canRepair(acc: AccountRow): boolean {
   return acc.role === "owner" || acc.is_duty === 1;
 }
 
+export function canUseTestGrant(acc: AccountRow | null, testMode: boolean): boolean {
+  return testMode && acc?.role === "owner";
+}
+
 /** Движение витов — только owner. Админ не двигает баланс ни одним способом. */
 export function assertOwner(acc: AccountRow | null): AccountRow {
   if (!acc || acc.role !== "owner") throw new DomainError("недостаточно прав: это действие доступно только владельцу", 403);

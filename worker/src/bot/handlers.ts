@@ -13,6 +13,7 @@ import {
   assertModerator,
   assertOwner,
   canRepair,
+  canUseTestGrant,
 } from "../domain/roles";
 import {
   balanceOf,
@@ -21,11 +22,12 @@ import {
   findByTgId,
   freeze,
   register,
+  ensureConfiguredOwner,
   setRole,
   systemAccountId,
   unfreeze,
 } from "../domain/accounts";
-import { accrue, correct, history, transfer } from "../domain/money";
+import { accrue, correct, history, testGrant, transfer } from "../domain/money";
 import { activateCode, codeActivations, createCode, listCodes } from "../domain/codes";
 import { createTask, listOpenTasks, pendingSubmissions, submitTask } from "../domain/tasks";
 import { createReport, listReports } from "../domain/reports";
@@ -36,6 +38,7 @@ export interface Deps {
   flags: FlagStore;
   settings: Settings;
   rand: () => number;
+  testMode: boolean;
 }
 
 const caps = (s: Settings) => ({ capMonth: s.capMonth, capDay: s.capDay, capSeason: s.capSeason });
@@ -50,7 +53,7 @@ const fmt = (n: number): string => {
 
 async function ensureUser(deps: Deps, tgId: number, nick: string | null, tgUsername: string | null): Promise<AccountRow> {
   const existing = await findByTgId(deps.sql, tgId);
-  if (existing) return assertActive(existing);
+  if (existing) return assertActive(await ensureConfiguredOwner(deps.sql, existing, nowSec()));
   if (!(await isModuleOn(deps.flags, "signup"))) throw new DomainError("регистрация временно закрыта: идут технические работы");
   return register(deps.sql, deps.settings, deps.rand, { tgId, nick, tgUsername }, nowSec());
 }
@@ -266,6 +269,16 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     if (!target || !Number.isInteger(amount) || amount === 0 || !reason) return ctx.reply("Формат: /correct ЛОГИН СУММА(+-) причина");
     const r = await correct(sql, caps(settings), { accountId: target.id, amount, reason, actorId: acc.id, opId: `corr:${acc.id}:${target.id}:${amount}:${nowSec()}` }, nowSec());
     await ctx.reply(r.ok ? `корректировка применена` : `отказ: ${r.reason}`);
+  });
+
+  bot.command("testgrant", async (ctx) => {
+    const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
+    if (!canUseTestGrant(acc, deps.testMode)) return ctx.reply("команда доступна только владельцу тестового бота");
+    const amount = Number((ctx.match?.toString() ?? "").trim());
+    if (!Number.isInteger(amount) || amount <= 0) return ctx.reply("Формат: /testgrant СУММА");
+    const ts = nowSec();
+    await testGrant(sql, { toId: acc!.id, amount, actorId: acc!.id, opId: `testgrant:${acc!.id}:${amount}:${ts}` }, ts);
+    await ctx.reply(`Тестово начислено ${fmt(amount)}. Баланс: ${fmt(await balanceOf(sql, acc!.id))}`);
   });
 
   bot.command("code", async (ctx) => {
