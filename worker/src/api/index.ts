@@ -10,7 +10,7 @@ import { assertActive, assertModerator, assertOwner, canRepair } from "../domain
 import { balanceOf, ensureConfiguredOwner, findByLogin, findByTgId, freeze, unfreeze } from "../domain/accounts";
 import { accrue, correct, history, integrityCheck, transfer } from "../domain/money";
 import { activateCode, codeActivations, createCode, listCodes } from "../domain/codes";
-import { createTask, listOpenTasks, pendingSubmissions, reviewSubmission, submitTask } from "../domain/tasks";
+import { createTask, listOpenTasks, pendingSubmissions, pendingTaskRewards, reviewSubmission, submitTask, grantApprovedTaskReward } from "../domain/tasks";
 import { answerReport, createReport, listReports, reportsOf } from "../domain/reports";
 import { checkTransferRate, registerTransfer } from "../ratelimit";
 import { audit } from "../audit";
@@ -175,6 +175,15 @@ export function buildApi(deps: ApiDeps): Hono {
     const r = await reviewSubmission(sql, caps(deps.settings), { submissionId: Number(params.id), approve: body.approve === true, rejectReason: (body.reject_reason as string) ?? null, reviewerId: acc.id, opId: `api:rv:${acc.id}:${params.id}:${ts}` }, ts, telegramCreditNotifier(sql, deps.botToken));
     if (!r.ok) throw new DomainError(r.reason);
     return { ok: true };
+  }));
+
+  app.get("/api/admin/task-rewards", withAdmin(async ({ sql }) => ({ items: await pendingTaskRewards(sql) })));
+
+  app.post("/api/admin/task-rewards/:id/grant", withAdmin(async ({ sql, acc, ts, settings }, _body, params) => {
+    assertOwner(acc);
+    const r = await grantApprovedTaskReward(sql, caps(settings), { submissionId: Number(params.id), ownerId: acc.id, opId: `task-reward:${params.id}:${acc.id}` }, ts);
+    if (!r.ok) throw new DomainError(r.reason);
+    return { ok: true, account_id: r.accountId, amount: r.amount };
   }));
 
   app.post("/api/admin/tasks", withAdmin(async ({ sql, acc, ts, settings }, body) => {

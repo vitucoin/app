@@ -49,6 +49,8 @@ export default {
         { command: "history", description: "история" },
         { command: "promo", description: "активация кода" },
         { command: "tasks", description: "задания" },
+        { command: "task", description: "задание / очередь (админ)" },
+        { command: "queue", description: "очередь рассмотрения" },
         { command: "report", description: "обращение" },
         { command: "help", description: "справка" },
         ...(env.TEST_MODE === "true" ? [{ command: "testgrant", description: "тестово начислить себе" }] : []),
