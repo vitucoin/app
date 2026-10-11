@@ -84,7 +84,6 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
   bot.command("start", async (ctx) => {
     const from = ctx.from;
     if (!from) return;
-    await ctx.reply("😍");
     const ts = nowSec();
     const acc = await ensureUser(deps, from.id, from.first_name ?? null, from.username ?? null);
     const startParam = ctx.match?.toString().trim();
