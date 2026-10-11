@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { makeSql, seededRand, T0 } from "./harness";
 import { ensureSystemAccounts, register, findByLogin, balanceOf, deleteAccount, systemAccountId } from "../src/domain/accounts";
-import { transfer, accrue, correct, history, integrityCheck } from "../src/domain/money";
+import { accrue, correct, history, integrityCheck, testGrant, transfer } from "../src/domain/money";
 import { claimUpdate } from "../src/domain/ops";
 import { DEFAULT_SETTINGS } from "../src/settings";
 
@@ -116,6 +116,15 @@ describe("капы начисления", () => {
 });
 
 describe("корректировка владельца", () => {
+  it("тестовое начисление не ограничено экономическими капами и оставляет запись в журнале", async () => {
+    const sql = makeSql();
+    await ensureSystemAccounts(sql, T0);
+    const acc = await register(sql, DEFAULT_SETTINGS, seededRand(17), { tgId: 2, nick: "T", tgUsername: "t" }, T0);
+    await testGrant(sql, { toId: acc.id, amount: 1_000_000, actorId: acc.id, opId: "test-grant" }, T0);
+    expect(await balanceOf(sql, acc.id)).toBe(1_000_000);
+    expect((await sql.all<{ kind: string; reason: string }>("SELECT kind, reason FROM ledger WHERE op_id = ?", "test-grant"))[0]).toEqual({ kind: "bonus", reason: "тестовое начисление" });
+  });
+
   it("положительная и отрицательная, с записью в аудит", async () => {
     const { sql, a } = await setup();
     const owner = await register(sql, DEFAULT_SETTINGS, seededRand(7), { tgId: 9, nick: "O", tgUsername: "o" }, T0);

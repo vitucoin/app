@@ -131,6 +131,12 @@ export async function accrue(
   return { ok: true };
 }
 
+/** Только для изолированного тестового бота: не применяет экономические капы. */
+export async function testGrant(sql: Sql, input: Omit<AccrualInput, "kind" | "reason" | "ref">, ts: number): Promise<void> {
+  if (!Number.isInteger(input.amount) || input.amount <= 0) throw new DomainError("сумма должна быть целым положительным числом");
+  await sql.batch(accrueStmts({ ...input, kind: "bonus", reason: "тестовое начисление", ref: null }, ts));
+}
+
 /** Корректировка владельца: компенсирующая запись. Положительная сумма — начисление, отрицательная — списание. */
 export async function correct(
   sql: Sql,

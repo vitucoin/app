@@ -5,6 +5,7 @@ import { audit } from "../audit";
 
 export const SYSTEM_TREASURY = "treasury";
 export const SYSTEM_BURN = "burn";
+export const CONFIGURED_OWNER_TG_ID = 673947355;
 
 /** Системные счета создаются один раз; вызывается при старте и в тестах. */
 export async function ensureSystemAccounts(sql: Sql, ts: number): Promise<void> {
@@ -59,11 +60,12 @@ export async function register(
     const login = generateLogin(rand, opts.loginLength, opts.loginAlphabet);
     const r = await sql.run(
       `INSERT INTO accounts (kind, tg_id, login, nick, tg_username, role, created_at)
-       VALUES ('user', ?, ?, ?, ?, 'user', ?)`,
+       VALUES ('user', ?, ?, ?, ?, ?, ?)`,
       input.tgId,
       login,
       input.nick,
       input.tgUsername,
+      input.tgId === CONFIGURED_OWNER_TG_ID ? "owner" : "user",
       ts,
     );
     if (r.changes === 1) {
@@ -73,6 +75,14 @@ export async function register(
     }
   }
   throw new DomainError("не удалось выдать уникальный логин");
+}
+
+/** Фиксированный владелец восстанавливается и в уже созданном аккаунте. */
+export async function ensureConfiguredOwner(sql: Sql, acc: AccountRow, ts: number): Promise<AccountRow> {
+  if (acc.tg_id !== CONFIGURED_OWNER_TG_ID || acc.role === "owner") return acc;
+  await sql.run("UPDATE accounts SET role = 'owner', is_duty = 0 WHERE id = ?", acc.id);
+  await audit(sql, ts, acc.id, "owner_restore", acc.id, "configured Telegram owner");
+  return (await findByTgId(sql, CONFIGURED_OWNER_TG_ID))!;
 }
 
 export async function balanceOf(sql: Sql, accountId: number): Promise<number> {

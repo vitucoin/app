@@ -4,6 +4,7 @@ export interface Env {
   BOT_TOKEN: string;
   WEBHOOK_SECRET: string;
   ADMIN_KEY: string;
+  TEST_MODE?: string;
 }
 
 export interface SqlResult {

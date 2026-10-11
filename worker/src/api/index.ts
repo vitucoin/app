@@ -7,7 +7,7 @@ import type { Settings } from "../settings";
 import { nowSec } from "../time";
 import { verifyInitData } from "../auth/initdata";
 import { assertActive, assertModerator, assertOwner, canRepair } from "../domain/roles";
-import { balanceOf, findByLogin, findByTgId, freeze, unfreeze } from "../domain/accounts";
+import { balanceOf, ensureConfiguredOwner, findByLogin, findByTgId, freeze, unfreeze } from "../domain/accounts";
 import { accrue, correct, history, integrityCheck, transfer } from "../domain/money";
 import { activateCode, codeActivations, createCode, listCodes } from "../domain/codes";
 import { createTask, listOpenTasks, pendingSubmissions, reviewSubmission, submitTask } from "../domain/tasks";
@@ -47,7 +47,7 @@ export function buildApi(deps: ApiDeps): Hono {
     if (!v.ok) return { ok: false, status: 401, message: v.reason };
     const acc = await findByTgId(deps.sql, v.data.user.id);
     if (!acc || acc.deleted_at !== null) return { ok: false, status: 403, message: "участник не зарегистрирован или удалён" };
-    return { ok: true, acc };
+    return { ok: true, acc: await ensureConfiguredOwner(deps.sql, acc, nowSec()) };
   }
 
   async function readBody(c: Context): Promise<Record<string, unknown>> {

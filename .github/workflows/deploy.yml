@@ -28,33 +28,64 @@ jobs:
       - name: Тесты
         run: npx vitest run --dir tests
 
-      - name: Миграции D1
+      - name: Миграции тестового D1
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler d1 migrations apply vitucoin-test --remote --config wrangler.test.toml
+
+      - name: Секреты тестового воркера
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          printf '%s' "${{ secrets.TEST_BOT_TOKEN }}" | npx wrangler secret put BOT_TOKEN --config wrangler.test.toml
+          printf '%s' "${{ secrets.WEBHOOK_SECRET }}" | npx wrangler secret put WEBHOOK_SECRET --config wrangler.test.toml
+          printf '%s' "${{ secrets.ADMIN_KEY }}" | npx wrangler secret put ADMIN_KEY --config wrangler.test.toml
+
+      - name: Деплой тестового воркера
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx wrangler deploy --config wrangler.test.toml
+
+      - name: Bootstrap тестового бота
+        env:
+          ADMIN_KEY: ${{ secrets.ADMIN_KEY }}
+        run: |
+          code=$(curl -sS -o /tmp/test-bootstrap.json -w "%{http_code}" -X POST \
+            https://vitucoin-test.vitucoin.workers.dev/api/bootstrap \
+            -H "X-Admin-Key: $ADMIN_KEY")
+          test "$code" = "200"
+          node -e 'const r=require("fs").readFileSync("/tmp/test-bootstrap.json","utf8"); if (!JSON.parse(r).ok) process.exit(1)'
+
+      - name: Миграции prod D1
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: npx wrangler d1 migrations apply vitucoin --remote
 
-      - name: Секреты воркера
+      - name: Секреты prod-воркера
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          echo "${{ secrets.BOT_TOKEN }}" | npx wrangler secret put BOT_TOKEN
-          echo "${{ secrets.WEBHOOK_SECRET }}" | npx wrangler secret put WEBHOOK_SECRET
-          echo "${{ secrets.ADMIN_KEY }}" | npx wrangler secret put ADMIN_KEY
+          printf '%s' "${{ secrets.BOT_TOKEN }}" | npx wrangler secret put BOT_TOKEN
+          printf '%s' "${{ secrets.WEBHOOK_SECRET }}" | npx wrangler secret put WEBHOOK_SECRET
+          printf '%s' "${{ secrets.ADMIN_KEY }}" | npx wrangler secret put ADMIN_KEY
 
-      - name: Деплой воркера
+      - name: Деплой prod-воркера
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: npx wrangler deploy
 
-      - name: Bootstrap бота (webhook, команды)
+      - name: Bootstrap prod-бота
         env:
           ADMIN_KEY: ${{ secrets.ADMIN_KEY }}
         run: |
-          code=$(curl -s -o /tmp/bootstrap.json -w "%{http_code}" -X POST \
+          code=$(curl -sS -o /tmp/prod-bootstrap.json -w "%{http_code}" -X POST \
             https://vitucoin-api.vitucoin.workers.dev/api/bootstrap \
             -H "X-Admin-Key: $ADMIN_KEY")
-          echo "bootstrap http $code"; cat /tmp/bootstrap.json
           test "$code" = "200"
+          node -e 'const r=require("fs").readFileSync("/tmp/prod-bootstrap.json","utf8"); if (!JSON.parse(r).ok) process.exit(1)'
