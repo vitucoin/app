@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { makeSql, seededRand, T0 } from "./harness";
 import { ensureSystemAccounts, register } from "../src/domain/accounts";
-import { createReport, answerReport, listReports, reportByNumber } from "../src/domain/reports";
+import { createReport, answerReport, listReports, reportByNumber, claimReport, closeReport } from "../src/domain/reports";
 import { DEFAULT_SETTINGS } from "../src/settings";
 
 async function setup() {
@@ -44,5 +44,22 @@ describe("жалобы", () => {
       expect(nums.has(rep.number)).toBe(false);
       nums.add(rep.number);
     }
+  });
+
+  it("атомарно берётся в работу только одним админом", async () => {
+    const { sql, owner, u } = await setup();
+    const second = await register(sql, DEFAULT_SETTINGS, seededRand(12), { tgId: 2, nick: "A", tgUsername: "a" }, T0);
+    await sql.run("UPDATE accounts SET role = 'admin' WHERE id = ?", second.id);
+    const rep = await createReport(sql, { accountId: u.id, tag: "ошибка", text: "сломалось", refKind: null, refId: null }, T0);
+    expect((await claimReport(sql, rep.id, owner.id, T0 + 1)).status).toBe("in_progress");
+    await expect(claimReport(sql, rep.id, second.id, T0 + 2)).rejects.toThrow(/уже/);
+  });
+
+  it("закрытие сохраняет статус закрытым", async () => {
+    const { sql, owner, u } = await setup();
+    const rep = await createReport(sql, { accountId: u.id, tag: "другое", text: "вопрос", refKind: null, refId: null }, T0);
+    await claimReport(sql, rep.id, owner.id, T0 + 1);
+    const closed = await closeReport(sql, rep.id, owner.id, T0 + 2);
+    expect(closed.status).toBe("closed");
   });
 });

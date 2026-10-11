@@ -45,7 +45,7 @@ export async function answerReport(
 ): Promise<ReportRow> {
   if (!input.answer) throw new DomainError("ответ не может быть пустым");
   const r = await sql.run(
-    "UPDATE reports SET status = 'answered', answer = ?, answered_by = ?, answered_at = ? WHERE id = ?",
+    "UPDATE reports SET status = 'answered', answer = ?, answered_by = ?, answered_at = ? WHERE id = ? AND status IN ('new','in_progress')",
     input.answer,
     input.byId,
     ts,
@@ -57,9 +57,26 @@ export async function answerReport(
   return rows[0]!;
 }
 
-export async function listReports(sql: Sql, status: string | null): Promise<ReportRow[]> {
-  if (status) return sql.all<ReportRow>("SELECT * FROM reports WHERE status = ? ORDER BY id DESC LIMIT 200", status);
-  return sql.all<ReportRow>("SELECT * FROM reports ORDER BY id DESC LIMIT 200");
+export async function claimReport(sql: Sql, reportId: number, byId: number, ts: number): Promise<ReportRow> {
+  const r = await sql.run("UPDATE reports SET status = 'in_progress' WHERE id = ? AND status = 'new'", reportId);
+  if (r.changes !== 1) throw new DomainError("обращение уже взято в работу или закрыто");
+  await audit(sql, ts, byId, "report_claim", reportId, null);
+  const rows = await sql.all<ReportRow>("SELECT * FROM reports WHERE id = ?", reportId);
+  return rows[0]!;
+}
+
+export async function closeReport(sql: Sql, reportId: number, byId: number, ts: number): Promise<ReportRow> {
+  const r = await sql.run("UPDATE reports SET status = 'closed' WHERE id = ? AND status IN ('new','in_progress','answered')", reportId);
+  if (r.changes !== 1) throw new DomainError("обращение уже закрыто или не найдено");
+  await audit(sql, ts, byId, "report_close", reportId, null);
+  const rows = await sql.all<ReportRow>("SELECT * FROM reports WHERE id = ?", reportId);
+  return rows[0]!;
+}
+
+export async function listReports(sql: Sql, status: string | null, tag: string | null = null, page = 0, pageSize = 10): Promise<ReportRow[]> {
+  const where = [status ? "status = ?" : "1=1", tag ? "tag = ?" : "1=1"].join(" AND ");
+  const params = [ ...(status ? [status] : []), ...(tag ? [tag] : []), Math.max(0, page) * pageSize, pageSize ];
+  return sql.all<ReportRow>(`SELECT * FROM reports WHERE ${where} ORDER BY id DESC LIMIT ? OFFSET ?`, ...params);
 }
 
 export async function reportsOf(sql: Sql, accountId: number): Promise<ReportRow[]> {

@@ -31,7 +31,7 @@ import {
 import { accrue, correct, history, testGrant, transfer } from "../domain/money";
 import { activateCode, codeActivations, createCode, listCodes } from "../domain/codes";
 import { createTask, listOpenTasks, pendingSubmissions, submitTask } from "../domain/tasks";
-import { createReport, listReports } from "../domain/reports";
+import { answerReport, claimReport, closeReport, createReport, listReports } from "../domain/reports";
 import { checkTransferRate, registerTransfer } from "../ratelimit";
 import { telegramCreditNotifier } from "../notifications";
 
@@ -63,7 +63,7 @@ async function ensureUser(deps: Deps, tgId: number, nick: string | null, tgUsern
 
 /** Мастер состояний для пошаговых команд: хранится в KV по chat_id. */
 interface WizardState {
-  kind: "send" | "report" | "task";
+  kind: "send" | "report" | "report_answer" | "task";
   step: number;
   data: Record<string, string>;
 }
@@ -167,6 +167,69 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     });
     await wizPut(flags, from.id, { kind: "report", step: 0, data: {} });
     await ctx.reply("Выберите тэг обращения:", { reply_markup: kb });
+  });
+
+  async function notifyAdmins(text: string): Promise<void> {
+    const admins = await sql.all<{ tg_id: number }>("SELECT tg_id FROM accounts WHERE role IN ('admin','owner') AND tg_id IS NOT NULL AND deleted_at IS NULL");
+    for (const admin of admins) {
+      try { await bot.api.sendMessage(admin.tg_id, text, { reply_markup: new InlineKeyboard().text("Жалобы", "reports:0:") }); } catch { /* заблокированный чат не ломает подачу */ }
+    }
+  }
+
+  bot.command("reports", async (ctx) => {
+    const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
+    if (!acc) return;
+    try { assertModerator(acc); } catch (e) { return ctx.reply((e as Error).message); }
+    const kb = new InlineKeyboard();
+    settings.reportTags.forEach((tag) => kb.text(tag, `reports:0:${tag}`).row());
+    kb.text("Все", "reports:0:");
+    await ctx.reply("Фильтр жалоб по тэгу:", { reply_markup: kb });
+  });
+
+  bot.callbackQuery(/^reports:(\d+):([^]*)$/, async (ctx) => {
+    const acc = await findByTgId(sql, ctx.from.id);
+    if (!acc) return ctx.answerCallbackQuery("сначала /start");
+    try { assertModerator(acc); } catch (e) { return ctx.answerCallbackQuery((e as Error).message); }
+    const page = Number(ctx.match![1]);
+    const tag = ctx.match![2] || null;
+    const rows = await listReports(sql, "new", tag, page, 10);
+    const kb = new InlineKeyboard();
+    for (const r of rows) kb.text(`#${r.number} ${r.tag}`, `report:${r.id}`).row();
+    if (page > 0) kb.text("Назад", `reports:${page - 1}:${tag ?? ""}`);
+    if (rows.length === 10) kb.text("Дальше", `reports:${page + 1}:${tag ?? ""}`);
+    await ctx.editMessageText(rows.map((r) => `${r.number} [${r.tag}] ${r.text ?? ""}`).join("\n") || "жалоб нет", { reply_markup: kb });
+    await ctx.answerCallbackQuery();
+  });
+
+  bot.callbackQuery(/^report:(\d+)$/, async (ctx) => {
+    const acc = await findByTgId(sql, ctx.from.id);
+    if (!acc) return ctx.answerCallbackQuery("сначала /start");
+    try { assertModerator(acc); } catch (e) { return ctx.answerCallbackQuery((e as Error).message); }
+    const rows = await sql.all<{ number: string; tag: string; text: string | null; status: string }>("SELECT number, tag, text, status FROM reports WHERE id = ?", Number(ctx.match![1]));
+    const r = rows[0];
+    if (!r) return ctx.answerCallbackQuery("жалоба не найдена");
+    const kb = new InlineKeyboard().text("Взять в работу", `report_claim:${ctx.match![1]}`).row().text("Ответить", `report_answer:${ctx.match![1]}`).row().text("Закрыть", `report_close:${ctx.match![1]}`);
+    await ctx.reply(`${r.number} [${r.tag}]\n${r.text ?? ""}\nСтатус: ${r.status}`, { reply_markup: kb });
+    await ctx.answerCallbackQuery();
+  });
+
+  bot.callbackQuery(/^report_claim:(\d+)$/, async (ctx) => {
+    const acc = await findByTgId(sql, ctx.from.id); if (!acc) return;
+    try { assertModerator(acc); const r = await claimReport(sql, Number(ctx.match![1]), acc.id, nowSec()); await ctx.answerCallbackQuery(`${r.number} взята в работу`); }
+    catch (e) { await ctx.answerCallbackQuery((e as Error).message); }
+  });
+
+  bot.callbackQuery(/^report_answer:(\d+)$/, async (ctx) => {
+    const acc = await findByTgId(sql, ctx.from.id); if (!acc) return;
+    try { assertModerator(acc); } catch (e) { return ctx.answerCallbackQuery((e as Error).message); }
+    await wizPut(flags, ctx.from.id, { kind: "report_answer", step: 0, data: { reportId: ctx.match![1]! } });
+    await ctx.answerCallbackQuery(); await ctx.reply("Напишите ответ пользователю одним сообщением.");
+  });
+
+  bot.callbackQuery(/^report_close:(\d+)$/, async (ctx) => {
+    const acc = await findByTgId(sql, ctx.from.id); if (!acc) return;
+    try { assertModerator(acc); const r = await closeReport(sql, Number(ctx.match![1]), acc.id, nowSec()); await ctx.answerCallbackQuery(`${r.number} закрыта`); }
+    catch (e) { await ctx.answerCallbackQuery((e as Error).message); }
   });
 
   bot.callbackQuery(/^rep_tag:(\d+)$/, async (ctx) => {
@@ -429,7 +492,18 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
       if (!acc) return;
       await wizDrop(flags, from.id);
       const rep = await createReport(sql, { accountId: acc.id, tag: st.data.tag!, text, refKind: null, refId: null }, nowSec());
+      await notifyAdmins(`Новая жалоба ${rep.tag} #${rep.number}`);
       return ctx.reply(`Обращение принято. Номер: ${rep.number}. Ответ придёт сообщением.`);
+    }
+
+    if (st.kind === "report_answer") {
+      const admin = await findByTgId(sql, from.id);
+      if (!admin) return;
+      await wizDrop(flags, from.id);
+      const rep = await answerReport(sql, { reportId: Number(st.data.reportId), answer: text, byId: admin.id }, nowSec());
+      const author = (await sql.all<{ tg_id: number }>("SELECT a.tg_id FROM reports r JOIN accounts a ON a.id = r.account_id WHERE r.id = ?", rep.id))[0];
+      if (author?.tg_id) await bot.api.sendMessage(author.tg_id, `Ответ по жалобе #${rep.number}: ${text}`);
+      return ctx.reply(`Ответ по жалобе #${rep.number} отправлен.`);
     }
 
     if (st.kind === "task") {
