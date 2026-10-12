@@ -59,6 +59,16 @@ describe("Telegram workflow заданий", () => {
     expect(await sql.all("SELECT id FROM task_reward_queue WHERE submission_id = ? AND status = 'pending'", submitted[0]!.id)).toHaveLength(1);
   });
 
+  it("владелец получает уведомление о новой жалобе с кнопкой очереди", async () => {
+    const { bot, owner, sent } = await setup();
+    await bot.handleUpdate({ update_id: 40, message: { message_id: 40, date: T0, chat: { id: 1, type: "private" }, from: { id: 1, is_bot: false, first_name: "Test" }, text: "/report", entities: [{ type: "bot_command", offset: 0, length: 7 }] } } as never);
+    await bot.handleUpdate({ update_id: 41, callback_query: { id: "cb4", from: { id: 1, is_bot: false, first_name: "Test" }, chat_instance: "x", data: "rep_tag:0", message: { message_id: 41, date: T0, chat: { id: 1, type: "private" }, from: { id: 1, is_bot: true, first_name: "test" }, text: "tag" } } } as never);
+    await bot.handleUpdate({ update_id: 42, message: { message_id: 42, date: T0, chat: { id: 1, type: "private" }, from: { id: 1, is_bot: false, first_name: "Test" }, text: "Не пришли админские кнопки" } } as never);
+    const notification = sent.find((m) => String(m.chatId) === String(owner.tg_id) && m.text.includes("Новая жалоба"));
+    expect(notification).toBeDefined();
+    expect(JSON.stringify(notification?.reply_markup)).toContain("reports:0:");
+  });
+
   it("owner завершает начисление из очереди и уведомляет пользователя", async () => {
     const { bot, sql, owner, user, sent } = await setup();
     const task = await createTask(sql, { small: [20, 50], medium: [50, 150], large: [150, 500] }, { title: "Афиша", description: null, price: 40, category: "small", proof: "optional", slots: null, expiresAt: null, createdBy: owner.id }, T0);
