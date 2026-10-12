@@ -68,9 +68,9 @@ describe("перевод", () => {
   it("уведомляет получателя о входящем переводе", async () => {
     const { sql, a, b } = await setup();
     await accrue(sql, caps, { toId: a.id, amount: 100, kind: "accrual", reason: "старт", ref: null, actorId: null, opId: "op0" }, T0);
-    const messages: string[] = [];
-    await transfer(sql, { fromId: a.id, toId: b.id, amount: 35 }, "op-notify", T0, async (_accountId, amount, reason) => { messages.push(`Вам начислено ${amount} витов: ${reason}`); });
-    expect(messages).toEqual(["Вам начислено 35 витов: перевод"]);
+    const notices: Array<{ accountId: number; amount: number; reason: string; fromId?: number | null }> = [];
+    await transfer(sql, { fromId: a.id, toId: b.id, amount: 35 }, "op-notify", T0, async (notice) => { notices.push(notice); });
+    expect(notices).toEqual([{ accountId: b.id, amount: 35, reason: "перевод", fromId: a.id }]);
   });
 
   it("перевод пишет одну запись журнала и двигает оба баланса", async () => {

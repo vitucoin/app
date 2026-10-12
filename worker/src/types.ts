@@ -23,7 +23,15 @@ export interface Sql {
   batch(stmts: Stmt[]): Promise<SqlResult[]>;
 }
 
-export type CreditNotifier = (accountId: number, amount: number, reason: string) => Promise<void>;
+/** Уведомление о зачислении витов участнику. fromId заполняется для переводов — чтобы назвать отправителя. */
+export interface CreditNotice {
+  accountId: number;
+  amount: number;
+  reason: string;
+  fromId?: number | null;
+}
+
+export type CreditNotifier = (notice: CreditNotice) => Promise<void>;
 
 export function d1Sql(db: D1Database): Sql {
   return {
