@@ -12,6 +12,8 @@ import { accrue, correct, history, integrityCheck, transfer } from "../domain/mo
 import { activateCode, codeActivations, createCode, listCodes } from "../domain/codes";
 import { createTask, listOpenTasks, pendingSubmissions, pendingTaskRewards, reviewSubmission, submitTask, grantApprovedTaskReward } from "../domain/tasks";
 import { answerReport, createReport, listReports, reportsOf } from "../domain/reports";
+import { getProfile, rateSchool } from "../domain/profiles";
+import { createMarketLot, listMarketLots, moderateMarketLot, applyToMarketLot, approveMarketApplication, deliverMarketOrder, confirmMarketOrder, disputeMarketOrder, rateOrder, addMarketMessage } from "../domain/market";
 import { checkTransferRate, registerTransfer } from "../ratelimit";
 import { audit } from "../audit";
 import QRCode from "qrcode";
@@ -102,12 +104,17 @@ export function buildApi(deps: ApiDeps): Hono {
   });
 
   app.get("/api/me", withUser(async ({ sql, acc }) => ({
-    login: acc.login,
-    nick: acc.nick,
-    role: acc.role,
-    is_duty: acc.is_duty === 1,
+    ...(await getProfile(sql, acc.id)),
     balance: await balanceOf(sql, acc.id),
   })));
+
+  app.get("/api/profiles/:id", withUser(async ({ sql }, _body, params) => getProfile(sql, Number(params.id))));
+
+  app.post("/api/profiles/:id/school-rating", withUser(async ({ sql, acc, ts }, body, params) => {
+    const result = await rateSchool(sql, { raterId: acc.id, targetId: Number(params.id), score: Number(body.score), comment: typeof body.comment === "string" ? body.comment : null, ts });
+    if (!result.ok) throw new DomainError(result.reason);
+    return result;
+  }));
 
   app.get("/api/history", withUser(async ({ sql, acc }) => ({ items: await history(sql, acc.id, 50) })));
 
@@ -141,6 +148,56 @@ export function buildApi(deps: ApiDeps): Hono {
     const r = await activateCode(sql, { ...caps(settings), qrOldPercent: settings.qrOldPercent, qrUsesPerAccount: settings.qrUsesPerAccount, qrNewUserHours: settings.qrNewUserHours }, { code, accountId: acc.id, accountCreatedAt: acc.created_at, opId: `api:promo:${acc.id}:${code}:${ts}` }, ts, telegramCreditNotifier(sql, deps.botToken));
     if (!r.ok) throw new DomainError(r.reason);
     return { ok: true, amount: r.amount };
+  }));
+
+  app.post("/api/market/lots/:id/apply", withUser(async ({ sql, acc, ts }, _body, params) => applyToMarketLot(sql, { lotId: Number(params.id), applicantId: acc.id, ts })));
+
+  app.post("/api/market/applications/:id/approve", withUser(async ({ sql, acc, ts, settings }, _body, params) => approveMarketApplication(sql, { applicationId: Number(params.id), authorId: acc.id, feePercent: settings.marketFeePercent, ts })));
+
+  app.post("/api/market/orders/:id/deliver", withUser(async ({ sql, acc, ts }, body, params) => deliverMarketOrder(sql, { orderId: Number(params.id), sellerId: acc.id, proofFileId: typeof body.proof_file_id === "string" ? body.proof_file_id : null, ts })));
+
+  app.post("/api/market/orders/:id/rate", withUser(async ({ sql, acc, ts }, body, params) => rateOrder(sql, { orderId: Number(params.id), raterId: acc.id, score: Number(body.score), comment: typeof body.comment === "string" ? body.comment : null, ts })));
+
+  app.post("/api/market/lots/:id/messages", withUser(async ({ sql, acc, ts }, body, params) => addMarketMessage(sql, { lotId: Number(params.id), orderId: body.order_id == null ? null : Number(body.order_id), senderId: acc.id, kind: String(body.kind ?? "text") as "text"|"photo"|"video", body: typeof body.body === "string" ? body.body : null, fileId: typeof body.file_id === "string" ? body.file_id : null, ts })));
+
+  app.post("/api/market/orders/:id/confirm", withUser(async ({ sql, acc, ts }, _body, params) => confirmMarketOrder(sql, { orderId: Number(params.id), buyerId: acc.id, ts })));
+
+  app.post("/api/market/orders/:id/dispute", withUser(async ({ sql, acc, ts }, body, params) => disputeMarketOrder(sql, { orderId: Number(params.id), accountId: acc.id, reason: String(body.reason ?? ""), ts })));
+
+  app.get("/api/market/lots", withUser(async ({ sql }) => ({ items: await listMarketLots(sql) })));
+
+  app.post("/api/market/lots", withUser(async ({ sql, acc, ts }, body) => {
+    const lot = await createMarketLot(sql, { authorId: acc.id, title: String(body.title ?? ""), description: String(body.description ?? ""), price: Number(body.price), proofRequired: body.proof_required === true, ts });
+    return { ok: true, id: lot.id, moderation_status: lot.moderation_status };
+  }));
+
+  app.get("/api/admin/market/applications", withAdmin(async ({ sql }) => ({ items: await sql.all("SELECT a.*, l.title, l.price, p.login AS applicant_login, p.nick AS applicant_nick FROM market_applications a JOIN market_lots l ON l.id=a.lot_id JOIN accounts p ON p.id=a.applicant_id WHERE a.status='pending' ORDER BY a.id LIMIT 100") })));
+
+  app.get("/api/admin/market/disputes", withAdmin(async ({ sql }) => ({ items: await sql.all("SELECT o.*, l.title FROM market_orders o JOIN market_lots l ON l.id=o.lot_id WHERE o.status='disputed' ORDER BY o.id LIMIT 100") })));
+
+  app.post("/api/admin/market/orders/:id/resolve", withAdmin(async ({ sql, acc, ts }, body, params) => {
+    const order = (await sql.all<{buyer_id:number;seller_id:number;amount:number;fee:number;status:string}>("SELECT buyer_id,seller_id,amount,fee,status FROM market_orders WHERE id=?", Number(params.id)))[0];
+    if (!order || order.status !== "disputed") throw new DomainError("спор не найден");
+    const winner = body.winner === "seller" ? order.seller_id : body.winner === "buyer" ? order.buyer_id : null;
+    if (!winner) throw new DomainError("winner должен быть buyer или seller");
+    const treasury = (await sql.all<{id:number}>("SELECT id FROM accounts WHERE kind='treasury'"))[0]?.id;
+    if (!treasury) throw new DomainError("казна не найдена");
+    const amount = winner === order.seller_id ? order.amount - order.fee : order.amount;
+    await sql.batch([
+      { sql: "UPDATE market_orders SET status=?, completed_at=?, updated_at=? WHERE id=? AND status='disputed'", params: [winner === order.seller_id ? "released" : "refunded", ts, ts, Number(params.id)] },
+      { sql: "UPDATE balances SET balance=balance-?, updated_at=? WHERE account_id=?", params: [amount, ts, treasury] },
+      { sql: "UPDATE balances SET balance=balance+?, updated_at=? WHERE account_id=?", params: [amount, ts, winner] },
+    ]);
+    await audit(sql, ts, acc.id, "market_dispute_resolve", Number(params.id), `winner=${body.winner} amount=${amount}`);
+    return { ok: true, amount };
+  }));
+
+  app.get("/api/admin/market/lots", withAdmin(async ({ sql }) => ({ items: await sql.all("SELECT * FROM market_lots WHERE moderation_status = 'pending' ORDER BY id LIMIT 100") })));
+
+  app.post("/api/admin/market/lots/:id/moderate", withAdmin(async ({ sql, acc, ts }, body, params) => {
+    const result = await moderateMarketLot(sql, { lotId: Number(params.id), moderatorId: acc.id, approve: body.approve === true, reason: typeof body.reason === "string" ? body.reason : null, ts });
+    if (!result.ok) throw new DomainError(result.reason);
+    return result;
   }));
 
   app.get("/api/tasks", withUser(async ({ sql, ts }) => ({ items: await listOpenTasks(sql, ts) })));
