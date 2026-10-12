@@ -150,7 +150,7 @@ export async function activateCode(
       ts,
     ),
   ]);
-  if (notify) await notify(input.accountId, amount, `код ${row.code}${row.label ? ` (${row.label})` : ""}`);
+  if (notify) await notify({ accountId: input.accountId, amount, reason: `код ${row.code}${row.label ? ` (${row.label})` : ""}` });
   return { ok: true, amount, isNewUser };
 }
 

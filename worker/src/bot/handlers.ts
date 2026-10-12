@@ -30,9 +30,11 @@ import {
 import { accrue, correct, history, testGrant, transfer } from "../domain/money";
 import { activateCode, codeActivations, createCode, listCodes } from "../domain/codes";
 import { createTask, listOpenTasks, pendingSubmissions, pendingTaskRewards, reviewSubmission, submitTask, grantApprovedTaskReward } from "../domain/tasks";
-import { answerReport, claimReport, closeReport, createReport, listReports } from "../domain/reports";
+import { answerReport, claimReport, closeReport, createReport, listReports, reportsOf } from "../domain/reports";
 import { checkTransferRate, registerTransfer } from "../ratelimit";
 import { telegramCreditNotifier } from "../notifications";
+import { fmtAmount } from "../format";
+import { myReportsText, reportAcceptedText, startText } from "./text";
 
 export interface Deps {
   sql: Sql;
@@ -45,13 +47,7 @@ export interface Deps {
 
 const caps = (s: Settings) => ({ capMonth: s.capMonth, capDay: s.capDay, capSeason: s.capSeason });
 
-const fmt = (n: number): string => {
-  const mod10 = n % 10;
-  const mod100 = n % 100;
-  if (mod10 === 1 && mod100 !== 11) return `${n} вит`;
-  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return `${n} вита`;
-  return `${n} витов`;
-};
+const fmt = fmtAmount;
 
 async function ensureUser(deps: Deps, tgId: number, nick: string | null, tgUsername: string | null): Promise<AccountRow> {
   const existing = await findByTgId(deps.sql, tgId);
@@ -89,16 +85,15 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     const ts = nowSec();
     const acc = await ensureUser(deps, from.id, from.first_name ?? null, from.username ?? null);
     const startParam = ctx.match?.toString().trim();
+    let codeLine = "";
     if (startParam && (await isModuleOn(flags, "promo"))) {
       const r = await activateCode(sql, { ...caps(settings), qrOldPercent: settings.qrOldPercent, qrUsesPerAccount: settings.qrUsesPerAccount, qrNewUserHours: settings.qrNewUserHours }, { code: startParam, accountId: acc.id, accountCreatedAt: acc.created_at, opId: `start:${from.id}:${startParam}:${ts}` }, ts);
-      if (r.ok) {
-        await ctx.reply(`Добро пожаловать! Ваш логин: ${acc.login}\nКод активирован: +${fmt(r.amount)}${r.isNewUser ? "" : " (для зарегистрированных)"}`);
-        return;
-      }
-      await ctx.reply(`Добро пожаловать! Ваш логин: ${acc.login}\nКод не сработал: ${r.reason}`);
-      return;
+      codeLine = r.ok
+        ? `\n\nКод активирован: +${fmt(r.amount)}${r.isNewUser ? "" : " (для зарегистрированных)"}`
+        : `\n\nКод не сработал: ${r.reason}`;
     }
-    await ctx.reply(`Добро пожаловать! Ваш логин: ${acc.login}\nОн нужен, чтобы вам переводили виты. Баланс: ${fmt(await balanceOf(sql, acc.id))}`);
+    // Приветствие объясняет новичку, зачем этот бот; логин и баланс считаются после активации кода.
+    await ctx.reply(`${startText(String(acc.login ?? ""), await balanceOf(sql, acc.id))}${codeLine}`, { parse_mode: "HTML" });
   });
 
   bot.command("me", async (ctx) => {
@@ -187,6 +182,34 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     });
     await wizPut(flags, from.id, { kind: "report", step: 0, data: {} });
     await ctx.reply("Выберите тэг обращения:", { reply_markup: kb });
+  });
+
+  /** "Мои жалобы": страница истории обращений автора. Кнопки листают по PAGE_SIZE записей. */
+  const MY_REPORTS_PAGE = 5;
+
+  async function myReportsPage(acc: AccountRow, page: number): Promise<{ text: string; kb: InlineKeyboard }> {
+    const rows = await reportsOf(sql, acc.id);
+    const from = Math.max(0, page) * MY_REPORTS_PAGE;
+    const slice = rows.slice(from, from + MY_REPORTS_PAGE);
+    const kb = new InlineKeyboard();
+    if (page > 0) kb.text("Назад", `myrep:${page - 1}`).row();
+    if (from + MY_REPORTS_PAGE < rows.length) kb.text("Дальше", `myrep:${page + 1}`).row();
+    return { text: myReportsText(slice), kb };
+  }
+
+  bot.command("myreports", async (ctx) => {
+    const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
+    if (!acc) return ctx.reply("Сначала /start");
+    const { text, kb } = await myReportsPage(acc, 0);
+    await ctx.reply(text, kb.inline_keyboard.length ? { reply_markup: kb } : undefined);
+  });
+
+  bot.callbackQuery(/^myrep:(\d+)$/, async (ctx) => {
+    const acc = await findByTgId(sql, ctx.from.id);
+    if (!acc) return ctx.answerCallbackQuery("сначала /start");
+    const { text, kb } = await myReportsPage(acc, Number(ctx.match![1]));
+    await ctx.editMessageText(text, kb.inline_keyboard.length ? { reply_markup: kb } : undefined);
+    await ctx.answerCallbackQuery();
   });
 
   async function notifyAdmins(text: string): Promise<void> {
@@ -279,6 +302,7 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
         "/task — создать задание / очередь заданий для owner/admin",
         "/queue — очередь рассмотрения",
         "/report — обращение в администрацию",
+        "/myreports — мои обращения и ответы",
         "/delme — удалить аккаунт",
       ].join("\n"),
     );
@@ -615,7 +639,7 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
       await wizDrop(flags, from.id);
     const rep = await createReport(sql, { accountId: acc.id, tag: st.data.tag!, text, refKind: null, refId: null }, nowSec());
     await notifyAdmins(`Новая жалоба ${rep.tag} #${rep.number}`);
-    return ctx.reply(`Обращение принято. Номер: ${rep.number}. Ответ придёт сообщением.`);
+    return ctx.reply(reportAcceptedText(rep.number), { reply_markup: new InlineKeyboard().text("Мои жалобы", "myrep:0") });
     }
 
     if (st.kind === "report_answer") {

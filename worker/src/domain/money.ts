@@ -38,7 +38,7 @@ export async function transfer(sql: Sql, input: TransferInput, opId: string, ts:
     { sql: "UPDATE balances SET balance = balance - ?, updated_at = ? WHERE account_id = ?", params: [input.amount, ts, input.fromId] },
     { sql: "UPDATE balances SET balance = balance + ?, updated_at = ? WHERE account_id = ?", params: [input.amount, ts, input.toId] },
   ]);
-  if (notify) await notify(input.toId, input.amount, input.reason ?? "перевод");
+  if (notify) await notify({ accountId: input.toId, amount: input.amount, reason: input.reason ?? "перевод", fromId: input.fromId });
   return { opId, ledgerIds: [0, 0] };
 }
 
@@ -130,7 +130,7 @@ export async function accrue(
   const checks = await accrueChecks(sql, opts, input.toId, input.amount, ts);
   if (!checks.ok) return checks;
   await sql.batch(accrueStmts(input, ts));
-  if (notify) await notify(input.toId, input.amount, input.reason ?? "начисление");
+  if (notify) await notify({ accountId: input.toId, amount: input.amount, reason: input.reason ?? "начисление" });
   return { ok: true };
 }
 
@@ -160,7 +160,7 @@ export async function correct(
       opId: input.opId,
     }, ts);
     if (!r.ok) return r;
-    if (notify) await notify(input.accountId, input.amount, input.reason);
+    if (notify) await notify({ accountId: input.accountId, amount: input.amount, reason: input.reason });
     await audit(sql, ts, input.actorId, "correction", input.accountId, `+${input.amount} ${input.reason}`);
     return { ok: true };
   }
