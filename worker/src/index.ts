@@ -52,10 +52,68 @@ export default {
         { command: "task", description: "задание / очередь (админ)" },
         { command: "queue", description: "очередь рассмотрения" },
         { command: "report", description: "обращение" },
+        { command: "reports", description: "очередь жалоб (админ)" },
+        { command: "code", description: "создать QR или промокод (owner)" },
+        { command: "codes", description: "список кодов (owner)" },
+        { command: "stats", description: "статистика (owner)" },
+        { command: "flags", description: "состояние модулей (owner)" },
+        { command: "flag", description: "управление модулями (owner)" },
+        { command: "role", description: "назначить роль (owner)" },
+        { command: "grant", description: "начислить виты (owner)" },
+        { command: "correct", description: "корректировка баланса (owner)" },
+        { command: "freeze", description: "заморозка участника (админ)" },
+        { command: "repair", description: "аварийный режим" },
         { command: "help", description: "справка" },
         ...(env.TEST_MODE === "true" ? [{ command: "testgrant", description: "тестово начислить себе" }] : []),
       ]);
-      return Response.json({ ok: true, bot: me.username });
+      const owner = await sql.all<{ tg_id: number }>("SELECT tg_id FROM accounts WHERE role = 'owner' AND tg_id IS NOT NULL AND deleted_at IS NULL");
+    for (const account of owner) {
+      await bot.api.setMyCommands([
+        { command: "start", description: "регистрация" },
+        { command: "me", description: "логин и баланс" },
+        { command: "balance", description: "баланс" },
+        { command: "send", description: "перевод" },
+        { command: "history", description: "история" },
+        { command: "promo", description: "активация кода" },
+        { command: "tasks", description: "задания" },
+        { command: "task", description: "создать задание / очередь" },
+        { command: "queue", description: "очередь рассмотрения" },
+        { command: "report", description: "обращение" },
+        { command: "reports", description: "очередь жалоб" },
+        { command: "code", description: "создать QR или промокод" },
+        { command: "codes", description: "список кодов" },
+        { command: "stats", description: "статистика" },
+        { command: "flags", description: "состояние модулей" },
+        { command: "flag", description: "управление модулями" },
+        { command: "role", description: "назначить роль" },
+        { command: "grant", description: "начислить виты" },
+        { command: "correct", description: "корректировка баланса" },
+        { command: "freeze", description: "заморозка участника" },
+        { command: "repair", description: "аварийный режим" },
+        { command: "help", description: "справка" },
+        ...(env.TEST_MODE === "true" ? [{ command: "testgrant", description: "тестово начислить себе" }] : []),
+      ], { scope: { type: "chat", chat_id: account.tg_id } });
+    }
+      const moderators = await sql.all<{ tg_id: number }>("SELECT tg_id FROM accounts WHERE role = 'admin' AND tg_id IS NOT NULL AND deleted_at IS NULL");
+      for (const account of moderators) {
+        await bot.api.setMyCommands([
+          { command: "start", description: "регистрация" },
+          { command: "me", description: "логин и баланс" },
+          { command: "balance", description: "баланс" },
+          { command: "send", description: "перевод" },
+          { command: "history", description: "история" },
+          { command: "promo", description: "активация кода" },
+          { command: "tasks", description: "задания" },
+          { command: "task", description: "создать задание / очередь" },
+          { command: "queue", description: "очередь рассмотрения" },
+          { command: "report", description: "обращение" },
+          { command: "reports", description: "очередь жалоб" },
+          { command: "freeze", description: "заморозка участника" },
+          { command: "repair", description: "аварийный режим" },
+          { command: "help", description: "справка" },
+        ], { scope: { type: "chat", chat_id: account.tg_id } });
+      }
+      return Response.json({ ok: true, bot: me.username, owner_command_scopes: owner.length, admin_command_scopes: moderators.length });
     }
 
     if (url.pathname === "/webhook/telegram") {

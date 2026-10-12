@@ -15,7 +15,7 @@ import { answerReport, createReport, listReports, reportsOf } from "../domain/re
 import { checkTransferRate, registerTransfer } from "../ratelimit";
 import { audit } from "../audit";
 import QRCode from "qrcode";
-import { telegramCreditNotifier } from "../notifications";
+import { telegramCreditNotifier, telegramAdminNotifier } from "../notifications";
 
 export interface ApiDeps {
   sql: Sql;
@@ -155,6 +155,7 @@ export function buildApi(deps: ApiDeps): Hono {
   app.post("/api/reports", withUser(async ({ sql, acc, ts }, body) => {
     if (!(await isModuleOn(deps.flags, "reports"))) throw new DomainError("приём обращений временно отключён");
     const rep = await createReport(sql, { accountId: acc.id, tag: String(body.tag ?? ""), text: (body.text as string) ?? null, refKind: (body.ref_kind as string) ?? null, refId: body.ref_id != null ? Number(body.ref_id) : null }, ts);
+    await telegramAdminNotifier(sql, deps.botToken, deps.settings.adminChatId, `Новая жалоба ${rep.tag} #${rep.number}`);
     return { ok: true, number: rep.number };
   }));
 
@@ -266,7 +267,7 @@ export function buildApi(deps: ApiDeps): Hono {
     const amount = Number(body.amount);
     const reason = String(body.reason ?? "");
     if (!Number.isInteger(amount) || amount <= 0 || !reason) throw new DomainError("нужны целая положительная сумма и причина");
-    const r = await accrue(sql, caps(settings), { toId: target.id, amount, kind: "accrual", reason, ref: null, actorId: acc.id, opId: `api:grant:${acc.id}:${target.id}:${amount}:${ts}` }, ts, telegramCreditNotifier(sql, deps.botToken));
+    const r = await accrue(sql, caps(settings), { toId: target.id, amount, kind: "accrual", reason, ref: null, actorId: acc.id, opId: `api:grant:${acc.id}:${target.id}:${amount}:${ts}` }, ts);
     if (!r.ok) throw new DomainError(r.reason);
     return { ok: true };
   }));

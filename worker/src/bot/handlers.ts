@@ -191,8 +191,11 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
 
   async function notifyAdmins(text: string): Promise<void> {
     const admins = await sql.all<{ tg_id: number }>("SELECT tg_id FROM accounts WHERE role IN ('admin','owner') AND tg_id IS NOT NULL AND deleted_at IS NULL");
-    for (const admin of admins) {
-      try { await bot.api.sendMessage(admin.tg_id, text, { reply_markup: new InlineKeyboard().text("Жалобы", "reports:0:") }); } catch { /* заблокированный чат не ломает подачу */ }
+    const configuredChat = Number(settings.adminChatId);
+    const recipients = new Set(admins.map((admin) => admin.tg_id));
+    if (Number.isSafeInteger(configuredChat) && configuredChat !== 0) recipients.add(configuredChat);
+    for (const chatId of recipients) {
+      try { await bot.api.sendMessage(chatId, text, { reply_markup: new InlineKeyboard().text("Жалобы", "reports:0:") }); } catch (error) { console.error("admin notification failed:", String(error).slice(0, 200)); }
     }
   }
 
@@ -610,9 +613,9 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
       const acc = await findByTgId(sql, from.id);
       if (!acc) return;
       await wizDrop(flags, from.id);
-      const rep = await createReport(sql, { accountId: acc.id, tag: st.data.tag!, text, refKind: null, refId: null }, nowSec());
-      await notifyAdmins(`Новая жалоба ${rep.tag} #${rep.number}`);
-      return ctx.reply(`Обращение принято. Номер: ${rep.number}. Ответ придёт сообщением.`);
+    const rep = await createReport(sql, { accountId: acc.id, tag: st.data.tag!, text, refKind: null, refId: null }, nowSec());
+    await notifyAdmins(`Новая жалоба ${rep.tag} #${rep.number}`);
+    return ctx.reply(`Обращение принято. Номер: ${rep.number}. Ответ придёт сообщением.`);
     }
 
     if (st.kind === "report_answer") {
