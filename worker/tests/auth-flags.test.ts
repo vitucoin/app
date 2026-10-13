@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { signInitData, verifyInitData } from "../src/auth/initdata";
 import { makeFakeKv, T0 } from "./harness";
-import { kvFlagStore, setFlag, isModuleOn, isReadonly } from "../src/flags";
+import { kvFlagStore, kvWizardStore, setFlag, isModuleOn, isReadonly } from "../src/flags";
 
 const TOKEN = "123456:TESTTOKEN";
 
@@ -66,5 +66,19 @@ describe("автоснятие флагов по TTL", () => {
     expect(await isModuleOn(store, "promo")).toBe(false);
     await setFlag(store, "promo", false, 30);
     expect(await isModuleOn(store, "promo")).toBe(true);
+  });
+
+  it("wizard state сериализуется отдельно от формата флагов и читается обратно", async () => {
+    let clock = T0;
+    const kv = makeFakeKv(() => clock);
+    const store = kvWizardStore(kv);
+    const state = { kind: "task" as const, step: 1, data: { title: "Тест задания", description: "Описание" } };
+    await store.put(673947355, state, 900);
+    expect(await kv.get("wiz:673947355")).toBe(JSON.stringify(state));
+    expect(await store.get(673947355)).toEqual(state);
+    clock += 901;
+    expect(await store.get(673947355)).toBeNull();
+    await kv.put("wiz:673947356", "1|123456");
+    expect(await store.get(673947356)).toBeNull();
   });
 });

@@ -3,7 +3,7 @@ import type { Env } from "./types";
 import { d1Sql } from "./types";
 import { nowSec } from "./time";
 import { loadSettings } from "./settings";
-import { kvFlagStore } from "./flags";
+import { kvFlagStore, kvWizardStore } from "./flags";
 import { secureRand } from "./logins";
 import { ensureSystemAccounts } from "./domain/accounts";
 import { registerHandlers } from "./bot/handlers";
@@ -146,7 +146,7 @@ export default {
       }
 
       const bot = makeBot(env);
-      registerHandlers(bot, { sql, flags, settings, rand: secureRand(), testMode: env.TEST_MODE === "true", botToken: env.BOT_TOKEN });
+      registerHandlers(bot, { sql, flags, settings, rand: secureRand(), testMode: env.TEST_MODE === "true", botToken: env.BOT_TOKEN, kv: env.KV });
       // webhookCallback в grammy зовёт bot.handleUpdate напрямую, минуя bot.catch:
       // ошибка отправки (чат заблокирован и т.п.) вылетела бы в 500, и Telegram
       // повторил бы апдейт. Апдейт уже учтён в ops, поэтому отвечаем 200.

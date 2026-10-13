@@ -9,6 +9,47 @@ export interface FlagStore {
   list(prefix: string): Promise<Array<{ key: string; value: string }>>;
 }
 
+export interface WizardState {
+  kind: "send" | "report" | "report_answer" | "task" | "task_apply" | "task_review" | "market_new" | "market_delivery";
+  step: number;
+  data: Record<string, string>;
+}
+
+/** Wizard state is raw JSON, separate from the packed boolean FlagStore format. */
+export interface WizardStore {
+  get(chatId: number): Promise<WizardState | null>;
+  put(chatId: number, state: WizardState, ttlSec?: number): Promise<void>;
+  delete(chatId: number): Promise<void>;
+}
+
+export function kvWizardStore(kv: KVNamespace): WizardStore {
+  const key = (chatId: number) => `wiz:${chatId}`;
+  return {
+    async get(chatId) {
+      const raw = await kv.get(key(chatId));
+      if (raw === null) return null;
+      try {
+        const state = JSON.parse(raw) as WizardState;
+        if (!state || typeof state.kind !== "string" || !Number.isInteger(state.step) || !state.data || typeof state.data !== "object") return null;
+        return state;
+      } catch { return null; }
+    },
+    async put(chatId, state, ttlSec = 900) {
+      await kv.put(key(chatId), JSON.stringify(state), { expirationTtl: ttlSec });
+    },
+    async delete(chatId) { await kv.delete(key(chatId)); },
+  };
+}
+
+export function memWizardStore(): WizardStore {
+  const values = new Map<number, WizardState>();
+  return {
+    async get(chatId) { return values.get(chatId) ?? null; },
+    async put(chatId, state) { values.set(chatId, structuredClone(state)); },
+    async delete(chatId) { values.delete(chatId); },
+  };
+}
+
 export function kvFlagStore(kv: KVNamespace, now: () => number = () => Date.now() / 1000): FlagStore {
   // KV не поддерживает TTL записи, поэтому срок храним в значении: "1|<unix-срок>".
   const pack = (value: string, ttlSec?: number) => packFlag(value, ttlSec, now());

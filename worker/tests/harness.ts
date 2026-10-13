@@ -55,13 +55,16 @@ export function seededRand(seed: number): () => number {
 
 /** Фейковый KVNamespace с управляемыми часами: TTL проверяется по now(). */
 export function makeFakeKv(now: () => number): KVNamespace {
-  const m = new Map<string, string>();
+  const m = new Map<string, { value: string; expiresAt: number }>();
   return {
     async get(key: string) {
-      return m.has(key) ? (m.get(key) as string) : null;
+      const item = m.get(key);
+      if (!item) return null;
+      if (now() >= item.expiresAt) { m.delete(key); return null; }
+      return item.value;
     },
-    async put(key: string, value: string) {
-      m.set(key, value);
+    async put(key: string, value: string, options?: { expirationTtl?: number }) {
+      m.set(key, { value, expiresAt: options?.expirationTtl ? now() + options.expirationTtl : Number.POSITIVE_INFINITY } as never);
     },
     async delete(key: string) {
       m.delete(key);
