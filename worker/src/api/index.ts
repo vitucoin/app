@@ -13,7 +13,7 @@ import { activateCode, codeActivations, createCode, listCodes } from "../domain/
 import { createTask, listOpenTasks, pendingSubmissions, pendingTaskRewards, reviewSubmission, submitTask, grantApprovedTaskReward } from "../domain/tasks";
 import { answerReport, createReport, listReports, reportsOf } from "../domain/reports";
 import { getProfile, rateSchool } from "../domain/profiles";
-import { createMarketLot, listMarketLots, moderateMarketLot, applyToMarketLot, approveMarketApplication, deliverMarketOrder, confirmMarketOrder, disputeMarketOrder, rateOrder, addMarketMessage } from "../domain/market";
+import { createMarketLot, listMarketLots, moderateMarketLot, applyToMarketLot, approveMarketApplication, deliverMarketOrder, confirmMarketOrder, disputeMarketOrder, rateOrder, addMarketMessage, resolveMarketDispute } from "../domain/market";
 import { checkTransferRate, registerTransfer } from "../ratelimit";
 import { audit } from "../audit";
 import QRCode from "qrcode";
@@ -176,20 +176,11 @@ export function buildApi(deps: ApiDeps): Hono {
   app.get("/api/admin/market/disputes", withAdmin(async ({ sql }) => ({ items: await sql.all("SELECT o.*, l.title FROM market_orders o JOIN market_lots l ON l.id=o.lot_id WHERE o.status='disputed' ORDER BY o.id LIMIT 100") })));
 
   app.post("/api/admin/market/orders/:id/resolve", withAdmin(async ({ sql, acc, ts }, body, params) => {
-    const order = (await sql.all<{buyer_id:number;seller_id:number;amount:number;fee:number;status:string}>("SELECT buyer_id,seller_id,amount,fee,status FROM market_orders WHERE id=?", Number(params.id)))[0];
-    if (!order || order.status !== "disputed") throw new DomainError("спор не найден");
-    const winner = body.winner === "seller" ? order.seller_id : body.winner === "buyer" ? order.buyer_id : null;
+    const winner = body.winner === "seller" || body.winner === "buyer" ? body.winner : null;
     if (!winner) throw new DomainError("winner должен быть buyer или seller");
-    const treasury = (await sql.all<{id:number}>("SELECT id FROM accounts WHERE kind='treasury'"))[0]?.id;
-    if (!treasury) throw new DomainError("казна не найдена");
-    const amount = winner === order.seller_id ? order.amount - order.fee : order.amount;
-    await sql.batch([
-      { sql: "UPDATE market_orders SET status=?, completed_at=?, updated_at=? WHERE id=? AND status='disputed'", params: [winner === order.seller_id ? "released" : "refunded", ts, ts, Number(params.id)] },
-      { sql: "UPDATE balances SET balance=balance-?, updated_at=? WHERE account_id=?", params: [amount, ts, treasury] },
-      { sql: "UPDATE balances SET balance=balance+?, updated_at=? WHERE account_id=?", params: [amount, ts, winner] },
-    ]);
-    await audit(sql, ts, acc.id, "market_dispute_resolve", Number(params.id), `winner=${body.winner} amount=${amount}`);
-    return { ok: true, amount };
+    const result = await resolveMarketDispute(sql, {orderId: Number(params.id), moderatorId: acc.id, winner, ts});
+    if (!result.ok) throw new DomainError(result.reason);
+    return result;
   }));
 
   app.get("/api/admin/market/lots", withAdmin(async ({ sql }) => ({ items: await sql.all("SELECT * FROM market_lots WHERE moderation_status = 'pending' ORDER BY id LIMIT 100") })));

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Bot } from "grammy";
-import { makeSql, seededRand, T0 } from "./harness";
+import { makeSql, seededRand, T0, makeFakeKv } from "./harness";
 import { ensureSystemAccounts, register, setRole } from "../src/domain/accounts";
 import { DEFAULT_SETTINGS } from "../src/settings";
 import { memFlagStore } from "../src/flags";
@@ -25,7 +25,7 @@ async function botSetup() {
     if (method === "sendMessage") sent.push({ chatId: payload.chat_id, text: payload.text ?? "", parse_mode: payload.parse_mode, reply_markup: payload.reply_markup });
     return Promise.resolve({ ok: true, result: true });
   }) as never);
-  registerHandlers(bot, { sql, flags, settings: { ...DEFAULT_SETTINGS }, rand, testMode: false, botToken: TOKEN });
+  registerHandlers(bot, { sql, flags, kv: makeFakeKv(() => T0), settings: { ...DEFAULT_SETTINGS }, rand, testMode: false, botToken: TOKEN });
   return { sql, owner, flags, bot, sent };
 }
 
