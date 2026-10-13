@@ -100,12 +100,12 @@ describe("задания", () => {
     await expect(reviewSubmission(sql, caps, { submissionId: photoSubmission.submissionId, approve: true, rejectReason: null, reviewerId: admin.id, opId: "photo-review" }, T0 + 13)).resolves.toEqual({ ok: true });
   });
 
-  it("двойная подача заявки одним человеком отклоняется", async () => {
+  it("двойная подача отклика одним человеком отклоняется", async () => {
     const { sql, owner, u1 } = await setup();
     const task = await createTask(sql, ranges, { title: "x", description: null, price: 20, category: "small", proof: "none", slots: null, expiresAt: null, createdBy: owner.id }, T0);
     await submitTask(sql, { taskId: task.id, accountId: u1.id, proofFileId: null, comment: null }, T0 + 10);
     const second = await submitTask(sql, { taskId: task.id, accountId: u1.id, proofFileId: null, comment: null }, T0 + 11);
-    expect(second).toEqual({ ok: false, reason: "У вас уже есть заявка на это задание" });
+    expect(second).toEqual({ ok: false, reason: "У вас уже есть отклик на это задание" });
     expect(await pendingSubmissions(sql)).toHaveLength(1);
   });
 
@@ -134,14 +134,14 @@ describe("задания", () => {
     expect(await balanceOf(sql, u1.id)).toBe(40);
   });
 
-  it("повторный разбор той же заявки отклоняется", async () => {
+  it("повторный разбор того же отклика отклоняется", async () => {
     const { sql, owner, admin, u1 } = await setup();
     const task = await createTask(sql, ranges, { title: "плакат", description: null, price: 40, category: "small", proof: "optional", slots: null, expiresAt: null, createdBy: owner.id }, T0);
     const sub = await submitTask(sql, { taskId: task.id, accountId: u1.id, proofFileId: null, comment: null }, T0 + 10);
     const submissionId = (sub as { submissionId: number }).submissionId;
 
     expect(await reviewSubmission(sql, caps, { submissionId, approve: true, rejectReason: null, reviewerId: admin.id, opId: "rv1" }, T0 + 20)).toEqual({ ok: true });
-    expect(await reviewSubmission(sql, caps, { submissionId, approve: true, rejectReason: null, reviewerId: admin.id, opId: "rv2" }, T0 + 21)).toEqual({ ok: false, reason: "Заявка уже разобрана" });
+    expect(await reviewSubmission(sql, caps, { submissionId, approve: true, rejectReason: null, reviewerId: admin.id, opId: "rv2" }, T0 + 21)).toEqual({ ok: false, reason: "Отклик уже разобран" });
     expect(await sql.all("SELECT id FROM task_reward_queue WHERE submission_id = ?", submissionId)).toHaveLength(1);
     const rows = await sql.all<{ taken_count: number }>("SELECT taken_count FROM tasks WHERE id = ?", task.id);
     expect(rows[0]!.taken_count).toBe(1);

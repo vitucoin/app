@@ -59,22 +59,25 @@ describe("Telegram workflow заданий", () => {
     await bot.handleUpdate({ update_id: 21, message: { message_id: 21, date: T0, chat: { id: user.tg_id, type: "private" }, from: { id: user.tg_id, is_bot: false, first_name: "Test" }, photo: [{ file_id: "photo-small", file_unique_id: "a", width: 10, height: 10 }, { file_id: "photo-large", file_unique_id: "b", width: 20, height: 20 }] } } as never);
     const submitted = await sql.all<{ id: number; proof_file_id: string }>("SELECT id, proof_file_id FROM task_submissions WHERE account_id = ?", user.id);
     expect(submitted[0]!.proof_file_id).toBe("photo-large");
-    expect(sent.some((m) => String(m.chatId) === String(admin.tg_id) && m.text.includes("Новая заявка"))).toBe(true);
+    expect(sent.some((m) => String(m.chatId) === String(admin.tg_id) && m.text.includes("Новый отклик"))).toBe(true);
 
     await bot.handleUpdate({ update_id: 22, callback_query: { id: "cb2", from: { id: admin.tg_id, is_bot: false, first_name: "Test" }, chat_instance: "x", data: `task:approve:${submitted[0]!.id}`, message: { message_id: 22, date: T0, chat: { id: admin.tg_id, type: "private" }, from: { id: 1, is_bot: true, first_name: "test" }, text: "queue" } } } as never);
     expect(await balanceOf(sql, user.id)).toBe(0);
-    expect(sent.some((m) => String(m.chatId) === String(user.tg_id) && m.text.includes("одобрена"))).toBe(true);
+    expect(sent.some((m) => String(m.chatId) === String(user.tg_id) && m.text.includes("одобрен"))).toBe(true);
     expect(await sql.all("SELECT id FROM task_reward_queue WHERE submission_id = ? AND status = 'pending'", submitted[0]!.id)).toHaveLength(1);
   });
 
-  it("владелец получает уведомление о новой жалобе с кнопкой очереди", async () => {
+  it("владелец получает уведомление о новой жалобе в формате «#тэг (номер)» с кнопкой открытия", async () => {
     const { bot, owner, sent } = await setup();
     await bot.handleUpdate({ update_id: 40, message: { message_id: 40, date: T0, chat: { id: 1, type: "private" }, from: { id: 1, is_bot: false, first_name: "Test" }, text: "/report", entities: [{ type: "bot_command", offset: 0, length: 7 }] } } as never);
     await bot.handleUpdate({ update_id: 41, callback_query: { id: "cb4", from: { id: 1, is_bot: false, first_name: "Test" }, chat_instance: "x", data: "rep_tag:0", message: { message_id: 41, date: T0, chat: { id: 1, type: "private" }, from: { id: 1, is_bot: true, first_name: "test" }, text: "tag" } } } as never);
     await bot.handleUpdate({ update_id: 42, message: { message_id: 42, date: T0, chat: { id: 1, type: "private" }, from: { id: 1, is_bot: false, first_name: "Test" }, text: "Не пришли админские кнопки" } } as never);
     const notification = sent.find((m) => String(m.chatId) === String(owner.tg_id) && m.text.includes("Новая жалоба"));
     expect(notification).toBeDefined();
-    expect(JSON.stringify(notification?.reply_markup)).toContain("reports:0:");
+    expect(notification!.text).toMatch(/Новая жалоба — #перевод \(R-\d{6}\)/);
+    expect(notification!.text).toContain("Не пришли админские кнопки");
+    expect(JSON.stringify(notification?.reply_markup)).toContain("report:");
+    expect(JSON.stringify(notification?.reply_markup)).toContain("Открыть жалобу");
   });
 
   it("owner завершает начисление из очереди и уведомляет пользователя", async () => {

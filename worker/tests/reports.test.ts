@@ -55,6 +55,52 @@ describe("жалобы", () => {
     await expect(claimReport(sql, rep.id, second.id, T0 + 2)).rejects.toThrow(/уже/);
   });
 
+  it("список возвращает жалобы в порядке свежести", async () => {
+    const { sql, u } = await setup();
+    const a = await createReport(sql, { accountId: u.id, tag: "перевод", text: "первая", refKind: null, refId: null }, T0);
+    const b = await createReport(sql, { accountId: u.id, tag: "ошибка", text: "вторая", refKind: null, refId: null }, T0 + 1);
+    const c = await createReport(sql, { accountId: u.id, tag: "другое", text: "третья", refKind: null, refId: null }, T0 + 2);
+    const news = await listReports(sql, "new");
+    expect(news).toHaveLength(3);
+    expect(news[0]!.id).toBe(c.id);
+    expect(news[1]!.id).toBe(b.id);
+    expect(news[2]!.id).toBe(a.id);
+  });
+
+  it("пагинация режет список по страницам", async () => {
+    const { sql, u } = await setup();
+    for (let i = 0; i < 3; i++) {
+      await createReport(sql, { accountId: u.id, tag: "другое", text: `т${i}`, refKind: null, refId: null }, T0 + i);
+    }
+    const page0 = await listReports(sql, "new", null, 0, 2);
+    expect(page0).toHaveLength(2);
+    const page1 = await listReports(sql, "new", null, 1, 2);
+    expect(page1).toHaveLength(1);
+    expect(page1[0]!.id).toBe(page0[1]!.id - 1);
+  });
+
+  it("фильтр по тэгу отдаёт только жалобы с этим тэгом", async () => {
+    const { sql, u } = await setup();
+    await createReport(sql, { accountId: u.id, tag: "перевод", text: "завис перевод", refKind: null, refId: null }, T0);
+    await createReport(sql, { accountId: u.id, tag: "ошибка", text: "сломалось", refKind: null, refId: null }, T0 + 1);
+    const tagged = await listReports(sql, "new", "перевод");
+    expect(tagged).toHaveLength(1);
+    expect(tagged[0]!.tag).toBe("перевод");
+  });
+
+  it("фильтр по статусу не отдаёт отвеченные в выборке new", async () => {
+    const { sql, owner, u } = await setup();
+    const rep = await createReport(sql, { accountId: u.id, tag: "ошибка", text: "сломалось", refKind: null, refId: null }, T0);
+    await createReport(sql, { accountId: u.id, tag: "другое", text: "вопрос", refKind: null, refId: null }, T0 + 1);
+    await answerReport(sql, { reportId: rep.id, answer: "готово", byId: owner.id }, T0 + 2);
+    const news = await listReports(sql, "new");
+    expect(news).toHaveLength(1);
+    expect(news.some((r) => r.id === rep.id)).toBe(false);
+    const answered = await listReports(sql, "answered");
+    expect(answered).toHaveLength(1);
+    expect(answered[0]!.id).toBe(rep.id);
+  });
+
   it("закрытие сохраняет статус закрытым", async () => {
     const { sql, owner, u } = await setup();
     const rep = await createReport(sql, { accountId: u.id, tag: "другое", text: "вопрос", refKind: null, refId: null }, T0);

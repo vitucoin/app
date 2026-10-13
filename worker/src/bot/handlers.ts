@@ -2,7 +2,7 @@ import { Bot, InlineKeyboard, type Context } from "grammy";
 import type { AccountRow, Sql } from "../types";
 import { DomainError } from "../types";
 import type { FlagStore, WizardState, WizardStore } from "../flags";
-import { MODULES, kvWizardStore } from "../flags";
+import { MODULES, d1WizardStore, kvWizardStore, memWizardStore } from "../flags";
 import { allFlags, isModuleOn, setFlag } from "../flags";
 import type { Settings } from "../settings";
 import { nowSec } from "../time";
@@ -32,8 +32,8 @@ import { answerReport, claimReport, closeReport, createReport, listReports, repo
 import { checkTransferRate, registerTransfer } from "../ratelimit";
 import { telegramCreditNotifier } from "../notifications";
 import { fmtAmount } from "../format";
-import { escHtml, helpText, historyLine, myReportsText, profileText, reportAcceptedText, roleLabel, startText } from "./text";
-import { createMarketLot, listMarketLots, applyToMarketLot, approveMarketApplication, rejectMarketApplication, deliverMarketOrder, confirmMarketOrder, disputeMarketOrder, rateOrder, addMarketMessage, moderateMarketLot, resolveMarketDispute } from "../domain/market";
+import { escHtml, helpText, historyLine, myReportsText, profileText, reportAcceptedText, reportStatusLabel, roleLabel, startText } from "./text";
+import { createMarketLot, listMarketLots, applyToMarketLot, approveMarketApplication, rejectMarketApplication, deliverMarketOrder, confirmMarketOrder, disputeMarketOrder, rateOrder, addMarketMessage, moderateMarketLot, resolveMarketDispute, closeMarketLot } from "../domain/market";
 import { getProfile, rateSchool } from "../domain/profiles";
 import { searchByLogin } from "../domain/search";
 
@@ -45,6 +45,8 @@ export interface Deps {
   testMode: boolean;
   botToken?: string;
   wizards?: WizardStore;
+  /** D1 для состояний мастеров: KV в итоге-согласованный и кнопки мастера терялись. */
+  db?: D1Database;
   kv?: KVNamespace;
 }
 
@@ -108,7 +110,9 @@ async function ensureUser(deps: Deps, tgId: number, nick: string | null, tgUsern
 
 export function registerHandlers(bot: Bot, deps: Deps): void {
   const { sql, flags, settings } = deps;
-  const wizards = deps.wizards ?? kvWizardStore(deps.kv!);
+  // Прод: состояния мастеров в D1 (сильная согласованность на чтение после записи).
+  // Тесты и локальные прогоны — KV или in-memory store.
+  const wizards = deps.wizards ?? (deps.db ? d1WizardStore(deps.db) : deps.kv ? kvWizardStore(deps.kv) : memWizardStore());
   const wizGet = (chatId: number) => wizards.get(chatId);
   const wizPut = (chatId: number, st: WizardState) => wizards.put(chatId, st, 900);
   const wizDrop = (chatId: number) => wizards.delete(chatId);
@@ -238,6 +242,7 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     if (!acc) return ctx.reply("Сначала отправьте /start, чтобы зарегистрироваться.");
     const rows = await listOpenTasks(sql, nowSec());
     if (!rows.length) return ctx.reply("Открытых заданий сейчас нет. Загляните позже.");
+    await ctx.reply("Задания школы: выполните задание, пришлите доказательство — администрация проверит и начислит награду. Статус откликов — в /myorders.");
     for (const t of rows) {
       const kb = new InlineKeyboard().text("Откликнуться", `task:apply:${t.id}`);
       const slots = t.slots !== null ? `\nСвободных мест: ${Math.max(0, t.slots - t.taken_count)}` : "";
@@ -263,9 +268,9 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     if (!result.ok) return ctx.reply(result.reason);
     await wizDrop(from.id);
     const task = (await sql.all<{ title: string }>("SELECT title FROM tasks WHERE id=?", taskId))[0]!;
-    await ctx.reply(`Отклик отправлен на рассмотрение. Номер заявки: #${result.submissionId}. Решение придёт сюда сообщением.`);
+    await ctx.reply(`Отклик отправлен на рассмотрение. Номер отклика: #${result.submissionId}. Решение придёт сюда сообщением, статус — в /myorders.`);
     const admins = await sql.all<{ tg_id: number }>("SELECT tg_id FROM accounts WHERE role IN ('owner','admin') AND deleted_at IS NULL AND tg_id IS NOT NULL");
-    for (const admin of admins) await bot.api.sendMessage(admin.tg_id, `Новая заявка #${result.submissionId} на задание «${task.title}». Очередь: /queue`);
+    for (const admin of admins) await bot.api.sendMessage(admin.tg_id, `Новый отклик #${result.submissionId} на задание «${task.title}». Разобрать: /queue`);
   });
 
   bot.callbackQuery(/^task:apply:(\d+)$/, async (ctx) => {
@@ -327,13 +332,17 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     await ctx.answerCallbackQuery();
   });
 
-  async function notifyAdmins(text: string): Promise<void> {
+  /**
+   * Уведомление администрации. Кнопка — по смыслу события (открыть жалобу,
+   * посмотреть объявление), а не дежурные «Жалобы» ко всему подряд.
+   */
+  async function notifyAdmins(text: string, kb?: InlineKeyboard): Promise<void> {
     const admins = await sql.all<{ tg_id: number }>("SELECT tg_id FROM accounts WHERE role IN ('admin','owner') AND tg_id IS NOT NULL AND deleted_at IS NULL");
     const configuredChat = Number(settings.adminChatId);
     const recipients = new Set(admins.map((admin) => admin.tg_id));
     if (Number.isSafeInteger(configuredChat) && configuredChat !== 0) recipients.add(configuredChat);
     for (const chatId of recipients) {
-      try { await bot.api.sendMessage(chatId, text, { reply_markup: new InlineKeyboard().text("Жалобы", "reports:0:") }); } catch (error) { console.error("admin notification failed:", String(error).slice(0, 200)); }
+      try { await bot.api.sendMessage(chatId, text, kb ? { reply_markup: kb } : undefined); } catch (error) { console.error("admin notification failed:", String(error).slice(0, 200)); }
     }
   }
 
@@ -370,7 +379,7 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     const r = rows[0];
     if (!r) return ctx.answerCallbackQuery("Жалоба не найдена");
     const kb = new InlineKeyboard().text("Взять в работу", `report_claim:${ctx.match![1]}`).row().text("Ответить", `report_answer:${ctx.match![1]}`).row().text("Закрыть", `report_close:${ctx.match![1]}`);
-    await ctx.reply(`${r.number} [${r.tag}]\n${r.text ?? ""}\nСтатус: ${r.status}`, { reply_markup: kb });
+    await ctx.reply(`Жалоба ${r.number}\nТема: ${r.tag}\n${r.text ?? ""}\nСтатус: ${reportStatusLabel(r.status)}`, { reply_markup: kb });
     await ctx.answerCallbackQuery();
   });
 
@@ -477,9 +486,15 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
        WHERE a.applicant_id = ? AND a.status IN ('pending','approved','rejected') ORDER BY a.id DESC LIMIT 20`,
       acc.id,
     );
+    // Отклики на школьные задания (/tasks) — участник должен видеть их статус здесь же.
+    const taskSubs = await sql.all<{ id: number; title: string; status: string; reject_reason: string | null }>(
+      `SELECT s.id, t.title, s.status, s.reject_reason FROM task_submissions s JOIN tasks t ON t.id = s.task_id
+       WHERE s.account_id = ? ORDER BY s.id DESC LIMIT 20`,
+      acc.id,
+    );
 
-    if (!incoming.length && !orders.length && !outgoing.length) {
-      return ctx.reply("Заказов и заявок пока нет. Задания участников — в /market.");
+    if (!incoming.length && !orders.length && !outgoing.length && !taskSubs.length) {
+      return ctx.reply("Заказов и заявок пока нет. Задания школы — в /tasks, задания участников — в /market.");
     }
 
     const kb = new InlineKeyboard();
@@ -521,6 +536,15 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
       sections.push("", "<b>Мои заявки на чужие задания</b>");
       const statusLabel: Record<string, string> = { pending: "ожидает решения заказчика", approved: "одобрена", rejected: "отклонена" };
       for (const a of outgoing) sections.push(`Заявка #${a.id} на «${escHtml(a.title)}»: ${statusLabel[a.status] ?? a.status}.`);
+    }
+
+    if (taskSubs.length) {
+      sections.push("", "<b>Мои отклики на задания школы</b>");
+      const subLabel: Record<string, string> = { pending: "на рассмотрении", approved: "одобрен, награда ждёт начисления", rejected: "отклонён" };
+      for (const s of taskSubs) {
+        const reason = s.status === "rejected" && s.reject_reason ? ` Причина: ${escHtml(s.reject_reason)}.` : "";
+        sections.push(`Отклик #${s.id} на «${escHtml(s.title)}»: ${subLabel[s.status] ?? s.status}.${reason}`);
+      }
     }
 
     await ctx.reply(sections.join("\n"), { parse_mode: "HTML", ...(kb.inline_keyboard.length ? { reply_markup: kb } : {}) });
@@ -683,29 +707,146 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     if (!acc) return ctx.reply("Сначала отправьте /start, чтобы зарегистрироваться.");
     try { assertModerator(acc); } catch (e) { return ctx.reply((e as Error).message); }
     const kb = new InlineKeyboard()
-      .text("Жалобы", "admin_queue:reports").text("Заявки заданий", "admin_queue:task_submissions").row()
-      .text("Модерация рынка", "admin_queue:market_lots").text("Заявки рынка", "admin_queue:market_apps").row()
-      .text("Споры рынка", "admin_queue:market_disputes").text("Начисления", "admin_queue:rewards");
-    await ctx.reply("Административные очереди. Выберите раздел:", { reply_markup: kb });
+      .text("Жалобы", "admin_queue:reports").text("Отклики на задания", "admin_queue:task_submissions").row()
+      .text("Начисления наград", "admin_queue:rewards").text("Задания рынка на модерации", "admin_queue:market_lots").row()
+      .text("Опубликованные задания рынка", "admin_queue:market_published").text("Споры по заказам", "admin_queue:market_disputes");
+    await ctx.reply(
+      [
+        "<b>Административные очереди</b>",
+        "• Жалобы — обращения участников к администрации.",
+        "• Отклики на задания — школьники прислали выполнение школьного задания; проверить и одобрить или отклонить.",
+        "• Начисления наград — одобренные отклики, по которым владелец проводит выплату.",
+        "• Задания рынка на модерации — школьники предлагают свои задания; опубликовать или отклонить.",
+        "• Опубликованные задания рынка — всё, что уже висит на рынке; можно прочитать, снять или написать автору.",
+        "• Споры по заказам — заказчик и исполнитель не сошлись; решить, кому достанутся виты.",
+      ].join("\n"),
+      { parse_mode: "HTML", reply_markup: kb },
+    );
   });
 
-  bot.callbackQuery(/^admin_queue:(reports|task_submissions|market_lots|market_apps|market_disputes|rewards)$/, async (ctx) => {
+  bot.callbackQuery(/^admin_queue:(reports|task_submissions|market_lots|market_published|market_disputes|rewards)$/, async (ctx) => {
     const acc = await findByTgId(sql, ctx.from.id); if (!acc) return ctx.answerCallbackQuery("Сначала /start");
     try { assertModerator(acc); } catch (e) { return ctx.answerCallbackQuery((e as Error).message); }
     const kind = ctx.match[1];
-    let text = "Очередь пуста.";
-    if (kind === "reports") { const rows = await listReports(sql, "new"); text = rows.map((r) => `${r.number} [${r.tag}] ${r.text ?? ""}`).join("\n") || text; }
+    const header: Record<string, string> = {
+      reports: "Жалобы участников. Нажмите на жалобу, чтобы открыть её.",
+      task_submissions: "Отклики школьников на задания. Проверьте доказательство и одобрите или отклоните.",
+      rewards: "Одобренные отклики: награду начисляет владелец кнопкой «Начислить».",
+      market_lots: "Задания школьников, ожидающие публикации на рынке. Одобрите или отклоните.",
+      market_published: "Опубликованные задания рынка. Нажмите на задание, чтобы прочитать, снять с публикации или написать автору.",
+      market_disputes: "Споры по заказам рынка: решите, кому достанутся зарезервированные виты — заказчику или исполнителю.",
+    };
+    const lines: string[] = [header[kind ?? ""] ?? "", ""];
+    const kb = new InlineKeyboard();
+    if (kind === "reports") {
+      const rows = await listReports(sql, "new");
+      const authors = await loginMap(rows.map((r) => r.account_id));
+      for (const r of rows) {
+        lines.push(`Жалоба #${r.tag} (${r.number}) от ${authors.get(r.account_id) ?? "—"}: ${r.text ?? ""}`);
+        kb.text(`#${r.tag} (${r.number})`, `report:${r.id}`).row();
+      }
+      if (!rows.length) lines.push("Новых жалоб нет.");
+    }
     if (kind === "task_submissions") {
       const rows = await pendingSubmissions(sql);
       const logins = await loginMap(rows.map((r) => r.account_id));
-      text = rows.map((r) => `Заявка #${r.id}: задание «${r.title}», участник ${logins.get(r.account_id) ?? `#${r.account_id}`}`).join("\n") || text;
+      for (const r of rows) {
+        const proof = r.proof_file_id ? "фото" : r.comment ? `текст: ${r.comment.slice(0, 100)}` : "без доказательства";
+        lines.push(`Отклик #${r.id}: задание «${r.title}», участник ${logins.get(r.account_id) ?? `#${r.account_id}`}, доказательство: ${proof}`);
+        kb.text(`Одобрить #${r.id}`, `task:approve:${r.id}`).text(`Отклонить #${r.id}`, `task:reject:${r.id}`).row();
+      }
+      if (!rows.length) lines.push("Откликов на рассмотрении нет.");
     }
-    if (kind === "rewards") { const rows = await pendingTaskRewards(sql); text = rows.map((r) => `Начисление #${r.submission_id}: «${r.title}», ${fmt(r.price)} — начисляет владелец`).join("\n") || text; }
+    if (kind === "rewards") {
+      const rows = await pendingTaskRewards(sql);
+      const logins = await loginMap(rows.map((r) => r.account_id));
+      for (const r of rows) {
+        lines.push(`Награда за «${r.title}»: ${fmt(r.price)} участнику ${logins.get(r.account_id) ?? `#${r.account_id}`}`);
+        kb.text(`Начислить #${r.submission_id}`, `task:grant:${r.submission_id}`).row();
+      }
+      if (!rows.length) lines.push("Начислений в очереди нет.");
+    }
+    if (kind === "market_lots") {
+      const rows = await sql.all<{ id: number; title: string; description: string | null; price: number; login: string | null }>(
+        "SELECT l.id, l.title, l.description, l.price, a.login FROM market_lots l JOIN accounts a ON a.id = l.author_id WHERE l.moderation_status = 'pending' ORDER BY l.id LIMIT 100",
+      );
+      for (const r of rows) {
+        lines.push(`#${r.id} «${r.title}», ${fmt(r.price)}, автор ${r.login ?? "—"}\n${r.description ?? ""}`);
+        kb.text(`Опубликовать #${r.id}`, `market_mod:${r.id}:yes`).text(`Отклонить #${r.id}`, `market_mod:${r.id}:no`).row();
+      }
+      if (!rows.length) lines.push("На модерации ничего нет.");
+    }
+    if (kind === "market_published") {
+      const rows = await sql.all<{ id: number; title: string; price: number; login: string | null }>(
+        "SELECT l.id, l.title, l.price, a.login FROM market_lots l JOIN accounts a ON a.id = l.author_id WHERE l.status = 'open' AND l.moderation_status = 'approved' ORDER BY l.id DESC LIMIT 100",
+      );
+      for (const r of rows) {
+        lines.push(`#${r.id} «${r.title}», ${fmt(r.price)}, автор ${r.login ?? "—"}`);
+        kb.text(`Открыть #${r.id}`, `lot_view:${r.id}`).row();
+      }
+      if (!rows.length) lines.push("Опубликованных заданий нет.");
+    }
+    if (kind === "market_disputes") {
+      const rows = await sql.all<{ id: number; title: string; reason: string | null; amount: number; buyer_login: string | null; seller_login: string | null }>(
+        `SELECT o.id, l.title, o.dispute_reason reason, o.amount, b.login AS buyer_login, s.login AS seller_login
+         FROM market_orders o JOIN market_lots l ON l.id = o.lot_id
+         JOIN accounts b ON b.id = o.buyer_id JOIN accounts s ON s.id = o.seller_id
+         WHERE o.status = 'disputed' ORDER BY o.id LIMIT 100`,
+      );
+      for (const r of rows) {
+        lines.push(`Спор по заказу #${r.id} «${r.title}»: сумма ${fmt(r.amount)}, заказчик ${r.buyer_login ?? "—"}, исполнитель ${r.seller_login ?? "—"}. Причина: ${r.reason ?? "не указана"}`);
+        kb.text(`Виты заказчику #${r.id}`, `market_resolve:${r.id}:buyer`).text(`Виты исполнителю #${r.id}`, `market_resolve:${r.id}:seller`).row();
+      }
+      if (!rows.length) lines.push("Споров нет.");
+    }
+    await ctx.answerCallbackQuery();
+    await ctx.reply(lines.join("\n"), kb.inline_keyboard.length ? { reply_markup: kb } : undefined);
+  });
+
+  /** Карточка объявления рынка для модератора: прочитать, снять, написать автору. */
+  bot.callbackQuery(/^lot_view:(\d+)$/, async (ctx) => {
+    const acc = await findByTgId(sql, ctx.from.id); if (!acc) return ctx.answerCallbackQuery("Сначала /start");
+    try { assertModerator(acc); } catch (e) { return ctx.answerCallbackQuery((e as Error).message); }
+    const lotId = Number(ctx.match[1]);
+    const lot = (await sql.all<{ id: number; title: string; description: string | null; price: number; status: string; moderation_status: string; author_login: string | null; author_id: number }>(
+      "SELECT l.id, l.title, l.description, l.price, l.status, l.moderation_status, a.login AS author_login, l.author_id FROM market_lots l JOIN accounts a ON a.id = l.author_id WHERE l.id = ?", lotId,
+    ))[0];
+    if (!lot) return ctx.answerCallbackQuery("Объявление не найдено");
     const kb = new InlineKeyboard();
-    if (kind === "market_lots") { const rows = await sql.all<{ id: number; title: string; price: number }>("SELECT id,title,price FROM market_lots WHERE moderation_status='pending' ORDER BY id LIMIT 100"); text = rows.map((r) => { kb.text(`Одобрить #${r.id}`, `market_mod:${r.id}:yes`).text(`Отклонить #${r.id}`, `market_mod:${r.id}:no`).row(); return `Объявление #${r.id}: ${r.title}, ${fmt(r.price)}`; }).join("\n") || text; }
-    if (kind === "market_apps") { const rows = await sql.all<{ id: number; title: string; applicant_login: string }>("SELECT a.id,l.title,p.login applicant_login FROM market_applications a JOIN market_lots l ON l.id=a.lot_id JOIN accounts p ON p.id=a.applicant_id WHERE a.status='pending' ORDER BY a.id LIMIT 100"); text = rows.map((r) => { kb.text(`Профиль ${r.applicant_login}`, `market_prof:${r.applicant_login}`).text(`Разрешить #${r.id}`, `market_allow:${r.id}`).text(`Отклонить #${r.id}`, `market_reject:${r.id}`).row(); return `Заявка #${r.id}: ${r.title}, ${r.applicant_login}`; }).join("\n") || text; }
-    if (kind === "market_disputes") { const rows = await sql.all<{ id: number; title: string; reason: string | null }>("SELECT o.id,l.title,o.dispute_reason reason FROM market_orders o JOIN market_lots l ON l.id=o.lot_id WHERE o.status='disputed' ORDER BY o.id LIMIT 100"); text = rows.map((r) => { kb.text(`В пользу заказчика #${r.id}`, `market_resolve:${r.id}:buyer`).text(`В пользу исполнителя #${r.id}`, `market_resolve:${r.id}:seller`).row(); return `Спор #${r.id}: ${r.title} — ${r.reason ?? ""}`; }).join("\n") || text; }
-    await ctx.answerCallbackQuery(); await ctx.reply(text, kb.inline_keyboard.length ? { reply_markup: kb } : undefined);
+    const state = lot.moderation_status === "pending"
+      ? "ожидает модерации"
+      : lot.moderation_status === "rejected"
+        ? "отклонено модерацией"
+        : lot.status === "open"
+          ? "опубликовано"
+          : "закрыто";
+    if (lot.moderation_status === "pending") kb.text("Опубликовать", `market_mod:${lotId}:yes`).text("Отклонить", `market_mod:${lotId}:no`).row();
+    if (lot.status === "open" && lot.moderation_status === "approved") kb.text("Снять с публикации", `lot_close:${lotId}`).row();
+    kb.text("Написать автору", `lot_message:${lotId}`);
+    await ctx.answerCallbackQuery();
+    await ctx.reply(
+      `Объявление #${lot.id} (${state})\nНазвание: ${lot.title}\nОписание: ${lot.description ?? "—"}\nЦена: ${fmt(lot.price)}\nАвтор: ${lot.author_login ?? "—"}`,
+      { reply_markup: kb },
+    );
+  });
+
+  bot.callbackQuery(/^lot_close:(\d+)$/, async (ctx) => {
+    const acc = await findByTgId(sql, ctx.from.id); if (!acc) return ctx.answerCallbackQuery("Сначала /start");
+    try { assertModerator(acc); } catch (e) { return ctx.answerCallbackQuery((e as Error).message); }
+    const lotId = Number(ctx.match[1]);
+    const result = await closeMarketLot(sql, { lotId, moderatorId: acc.id, ts: nowSec() });
+    if (!result.ok) return ctx.answerCallbackQuery(result.reason);
+    const lot = (await sql.all<{ tg_id: number | null; title: string }>("SELECT a.tg_id, l.title FROM market_lots l JOIN accounts a ON a.id = l.author_id WHERE l.id = ?", lotId))[0];
+    await notifyTg(lot?.tg_id, `Ваше задание «${lot?.title ?? ""}» снято с публикации администрацией.`);
+    await ctx.answerCallbackQuery("Объявление снято с публикации");
+  });
+
+  bot.callbackQuery(/^lot_message:(\d+)$/, async (ctx) => {
+    const acc = await findByTgId(sql, ctx.from.id); if (!acc) return ctx.answerCallbackQuery("Сначала /start");
+    try { assertModerator(acc); } catch (e) { return ctx.answerCallbackQuery((e as Error).message); }
+    await wizPut(ctx.from.id, { kind: "lot_message", step: 0, data: { lotId: ctx.match[1]! } });
+    await ctx.answerCallbackQuery();
+    await ctx.reply("Напишите сообщение автору задания одним сообщением. Он получит его от бота.");
   });
 
   bot.callbackQuery(/^market_mod:(\d+):(yes|no)$/, async (ctx) => {
@@ -875,16 +1016,19 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
       const queue = await pendingTaskRewards(sql);
       const logins = await loginMap(subs.map((s) => s.account_id));
       const lines = [
-        ...subs.map((s) => `Заявка #${s.id}: задание «${s.title}», участник ${logins.get(s.account_id) ?? `#${s.account_id}`}${s.proof_file_id ? " (прислал фото)" : s.comment ? ` (написал: ${s.comment})` : ""}`),
-        ...queue.map((r) => `Одобрена заявка #${r.submission_id}: «${r.title}» · ${fmt(r.price)} — начисляет владелец`),
+        "/task — команда администрации: создать школьное задание (/task new) и разобрать отклики участников. Список заданий для выполнения — /tasks.",
+        "",
+        ...subs.map((s) => `Отклик #${s.id}: задание «${s.title}», участник ${logins.get(s.account_id) ?? `#${s.account_id}`}${s.proof_file_id ? " (прислал фото)" : s.comment ? ` (написал: ${s.comment})` : ""}`),
+        ...queue.map((r) => `Одобрен отклик #${r.submission_id}: «${r.title}» · ${fmt(r.price)} — начисляет владелец`),
       ];
       const kb = new InlineKeyboard();
       for (const s of subs) kb.text(`Одобрить #${s.id}`, `task:approve:${s.id}`).text(`Отклонить #${s.id}`, `task:reject:${s.id}`).row();
       for (const r of queue) kb.text(`Начислить #${r.submission_id}`, `task:grant:${r.submission_id}`).row();
-      return ctx.reply(lines.join("\n") || "Очередь заявок пуста. Новое задание — /task new.", kb.inline_keyboard.length ? { reply_markup: kb } : undefined);
+      if (!subs.length && !queue.length) lines.push("Откликов на рассмотрении нет.");
+      return ctx.reply(lines.join("\n"), kb.inline_keyboard.length ? { reply_markup: kb } : undefined);
     }
     await wizPut(ctx.from!.id, { kind: "task", step: 0, data: {} });
-    return ctx.reply("Создадим задание. Шаг 1: напишите название — коротко, что нужно сделать.");
+    return ctx.reply("Создадим школьное задание — его увидят участники в /tasks. Шаг 1: напишите название — коротко, что нужно сделать.");
   });
 
   bot.callbackQuery(/^task:approve:(\d+)$/, async (ctx) => {
@@ -894,12 +1038,12 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     const result = await reviewSubmission(sql, caps(settings), { submissionId, approve: true, rejectReason: null, reviewerId: acc.id, opId: `review:${submissionId}:${acc.id}` }, nowSec());
     if (!result.ok) return ctx.answerCallbackQuery(result.reason);
     const rows = await sql.all<{ tg_id: number | null; title: string; price: number }>("SELECT a.tg_id, t.title, t.price FROM task_submissions s JOIN accounts a ON a.id = s.account_id JOIN tasks t ON t.id = s.task_id WHERE s.id = ?", submissionId);
-    const message = `Заявка #${submissionId} одобрена. Награду ${fmt(rows[0]!.price)} начисляет владелец кнопкой «Начислить» в /queue.`;
+    const message = `Отклик #${submissionId} одобрен. Награду ${fmt(rows[0]!.price)} начисляет владелец кнопкой «Начислить» в /queue.`;
     const owners = await sql.all<{ tg_id: number }>("SELECT tg_id FROM accounts WHERE role = 'owner' AND deleted_at IS NULL AND tg_id IS NOT NULL");
     await ctx.answerCallbackQuery("Одобрено; начисление ждёт владельца");
     await ctx.reply(message);
     for (const owner of owners) await bot.api.sendMessage(owner.tg_id, message);
-    await notifyTg(rows[0]?.tg_id, `Ваша заявка на задание «${rows[0]?.title ?? ""}» одобрена. Награда ${fmt(rows[0]?.price ?? 0)} поступит, как только владелец проведёт начисление.`);
+    await notifyTg(rows[0]?.tg_id, `Ваш отклик на задание «${rows[0]?.title ?? ""}» одобрен. Награда ${fmt(rows[0]?.price ?? 0)} поступит, как только владелец проведёт начисление.`);
   });
 
   bot.callbackQuery(/^task:reject:(\d+)$/, async (ctx) => {
@@ -907,10 +1051,10 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     if (!acc || (acc.role !== "admin" && acc.role !== "owner")) return ctx.answerCallbackQuery("Недостаточно прав");
     const submissionId = Number(ctx.match[1]);
     const rows = await sql.all("SELECT id FROM task_submissions WHERE id = ? AND status = 'pending'", submissionId);
-    if (!rows.length) return ctx.answerCallbackQuery("Заявка уже разобрана или не найдена");
+    if (!rows.length) return ctx.answerCallbackQuery("Отклик уже разобран или не найден");
     await wizPut(ctx.from.id, { kind: "task_review", step: 0, data: { submissionId: String(submissionId) } });
     await ctx.answerCallbackQuery();
-    await ctx.reply(`Напишите причину отклонения заявки #${submissionId} одним сообщением. Участник получит её уведомлением.`);
+    await ctx.reply(`Напишите причину отклонения отклика #${submissionId} одним сообщением. Участник получит её уведомлением.`);
   });
 
   bot.callbackQuery(/^task:grant:(\d+)$/, async (ctx) => {
@@ -922,7 +1066,7 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     const rows = await sql.all<{ tg_id: number | null; title: string }>("SELECT a.tg_id, t.title FROM task_submissions s JOIN accounts a ON a.id = s.account_id JOIN tasks t ON t.id = s.task_id WHERE s.id = ?", submissionId);
     await ctx.answerCallbackQuery("Награда начислена");
     await notifyTg(rows[0]?.tg_id, `За задание «${rows[0]?.title ?? ""}» начислено ${fmt(result.amount)}. Баланс: ${fmt(await balanceOf(sql, result.accountId))}`);
-    await ctx.reply(`Начислено ${fmt(result.amount)} по заявке #${submissionId}.`);
+    await ctx.reply(`Начислено ${fmt(result.amount)} по отклику #${submissionId}.`);
   });
 
   bot.command("queue", async (ctx) => {
@@ -938,8 +1082,8 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     const reps = await listReports(sql, "new");
     const logins = await loginMap(subs.map((s) => s.account_id));
     const lines = [
-      ...subs.map((s) => `Заявка #${s.id}: задание «${s.title}», участник ${logins.get(s.account_id) ?? `#${s.account_id}`}`),
-      ...queue.map((r) => `Одобрена заявка #${r.submission_id}: «${r.title}» · ${fmt(r.price)} — начисляет владелец`),
+      ...subs.map((s) => `Отклик #${s.id}: задание «${s.title}», участник ${logins.get(s.account_id) ?? `#${s.account_id}`}`),
+      ...queue.map((r) => `Одобрен отклик #${r.submission_id}: «${r.title}» · ${fmt(r.price)} — начисляет владелец`),
       ...reps.map((r) => `Жалоба ${r.number} [${r.tag}]: ${r.text ?? ""}`),
     ];
     const kb = new InlineKeyboard();
@@ -979,7 +1123,7 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
 
   bot.callbackQuery(/^tw_proof:(none|optional|required)$/, async (ctx) => {
     const st = await wizGet(ctx.from.id);
-    if (!st || st.kind !== "task" || st.step !== 3) return ctx.answerCallbackQuery("Сначала создайте задание: /task new");
+    if (!st || st.kind !== "task" || st.step < 3) return ctx.answerCallbackQuery("Сначала создайте задание: /task new");
     st.data.proof = ctx.match[1]!;
     st.step = 4;
     await wizPut(ctx.from.id, st);
@@ -989,7 +1133,13 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
 
   bot.callbackQuery(/^tw_slots:(-|\d+)$/, async (ctx) => {
     const st = await wizGet(ctx.from.id);
-    if (!st || st.kind !== "task" || st.step !== 4) return ctx.answerCallbackQuery("Сначала создайте задание: /task new");
+    if (!st || st.kind !== "task" || st.step < 3) return ctx.answerCallbackQuery("Сначала создайте задание: /task new");
+    // Кнопки подтверждения могут прийти позже мест (или наоборот): если подтверждение
+    // ещё не выбрано — не роняем мастера, а просим выбрать его первым.
+    if (!st.data.proof) {
+      await ctx.answerCallbackQuery();
+      return ctx.reply("Сначала выберите, как подтвердить выполнение:", { reply_markup: proofKeyboard() });
+    }
     await ctx.answerCallbackQuery();
     await finishTaskCreationFor(ctx, st, ctx.match[1]!);
   });
@@ -1001,7 +1151,10 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     if (!acc) return ctx.answerCallbackQuery("Сначала /start");
     await wizDrop(ctx.from.id);
     const lot = await createMarketLot(sql, { authorId: acc.id, title: st.data.title ?? "", description: st.data.description ?? "", price: Number(st.data.price), proofRequired: ctx.match[1] === "1", ts: nowSec() });
-    await notifyAdmins(`Новое объявление рынка #${lot.id} отправлено на модерацию.`);
+    await notifyAdmins(
+      `Новое задание на рынок — «${lot.title}» (#${lot.id})\nАвтор: ${acc.login}\nЦена: ${fmt(lot.price)}\nОписание: ${lot.description ?? "—"}`,
+      new InlineKeyboard().text("Открыть модерацию", `lot_view:${lot.id}`),
+    );
     await ctx.answerCallbackQuery();
     return ctx.reply(`Объявление #${lot.id} отправлено на проверку. После одобрения оно появится в /market, а заявки — в /myorders.`);
   });
@@ -1046,9 +1199,9 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
       if (!result.ok) return ctx.reply(result.reason);
       await wizDrop(from.id);
       const task = (await sql.all<{ title: string }>("SELECT title FROM tasks WHERE id=?", taskId))[0]!;
-      await ctx.reply(`Отклик отправлен на рассмотрение. Номер заявки: #${result.submissionId}. Решение придёт сюда сообщением.`);
+      await ctx.reply(`Отклик отправлен на рассмотрение. Номер отклика: #${result.submissionId}. Решение придёт сюда сообщением, статус — в /myorders.`);
       const admins = await sql.all<{ tg_id: number }>("SELECT tg_id FROM accounts WHERE role IN ('owner','admin') AND deleted_at IS NULL AND tg_id IS NOT NULL");
-      for (const admin of admins) await bot.api.sendMessage(admin.tg_id, `Новая заявка #${result.submissionId} на задание «${task.title}». Очередь: /queue`);
+      for (const admin of admins) await bot.api.sendMessage(admin.tg_id, `Новый отклик #${result.submissionId} на задание «${task.title}». Разобрать: /queue`);
       return;
     }
     if (!("text" in ctx.message) || typeof ctx.message.text !== "string") return next();
@@ -1118,8 +1271,23 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
       await wizDrop(from.id);
       const result = await disputeMarketOrder(sql, { orderId, accountId: acc.id, reason: text, ts: nowSec() });
       if (!result.ok) return ctx.reply(result.reason);
-      await notifyAdmins(`Спор по заказу рынка #${orderId}: ${text}`);
+      await notifyAdmins(
+        `Спор по заказу рынка #${orderId}: ${text}`,
+        new InlineKeyboard().text("Разобрать споры", "admin_queue:market_disputes"),
+      );
       return ctx.reply(`Спор по заказу #${orderId} передан администрации. Решение придёт сюда сообщением.`);
+    }
+
+    if (st.kind === "lot_message") {
+      const admin = await findByTgId(sql, from.id);
+      if (!admin) return;
+      try { assertModerator(admin); } catch (e) { await wizDrop(from.id); return ctx.reply((e as Error).message); }
+      const lotId = Number(st.data.lotId);
+      await wizDrop(from.id);
+      const lot = (await sql.all<{ tg_id: number | null; title: string }>("SELECT a.tg_id, l.title FROM market_lots l JOIN accounts a ON a.id = l.author_id WHERE l.id = ?", lotId))[0];
+      if (!lot) return ctx.reply("Объявление не найдено.");
+      await notifyTg(lot.tg_id, `Сообщение администрации по вашему заданию «${lot.title}»: ${text}`);
+      return ctx.reply(`Сообщение отправлено автору задания «${lot.title}».`);
     }
 
     if (st.kind === "report") {
@@ -1132,7 +1300,10 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
       }
       await wizDrop(from.id);
       const rep = await createReport(sql, { accountId: acc.id, tag: st.data.tag!, text, refKind: null, refId: null }, nowSec());
-      await notifyAdmins(`Новая жалоба ${rep.tag} #${rep.number}`);
+      await notifyAdmins(
+        `Новая жалоба — #${rep.tag} (${rep.number})\nОт: ${acc.login ?? "—"}\n${text}`,
+        new InlineKeyboard().text("Открыть жалобу", `report:${rep.id}`),
+      );
       return ctx.reply(reportAcceptedText(rep.number), { reply_markup: new InlineKeyboard().text("Мои жалобы", "myrep:0") });
     }
 
@@ -1148,14 +1319,14 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
 
     if (st.kind === "task_review") {
       const admin = await findByTgId(sql, from.id);
-      if (!admin || (admin.role !== "owner" && admin.role !== "admin")) return ctx.reply("Недостаточно прав: заявки разбирает администрация.");
+      if (!admin || (admin.role !== "owner" && admin.role !== "admin")) return ctx.reply("Недостаточно прав: отклики разбирает администрация.");
       const submissionId = Number(st.data.submissionId);
       await wizDrop(from.id);
       const result = await reviewSubmission(sql, caps(settings), { submissionId, approve: false, rejectReason: text, reviewerId: admin.id, opId: `review-reject:${submissionId}:${admin.id}` }, nowSec());
       if (!result.ok) return ctx.reply(result.reason);
       const rows = await sql.all<{ tg_id: number | null; title: string }>("SELECT a.tg_id, t.title FROM task_submissions s JOIN accounts a ON a.id = s.account_id JOIN tasks t ON t.id = s.task_id WHERE s.id = ?", submissionId);
-      await notifyTg(rows[0]?.tg_id, `Заявка на задание «${rows[0]?.title ?? ""}» отклонена. Причина: ${text}`);
-      return ctx.reply(`Заявка #${submissionId} отклонена. Участник получил причину: ${text}`);
+      await notifyTg(rows[0]?.tg_id, `Ваш отклик на задание «${rows[0]?.title ?? ""}» отклонён. Причина: ${text}`);
+      return ctx.reply(`Отклик #${submissionId} отклонён. Участник получил причину: ${text}`);
     }
 
     if (st.kind === "task") {

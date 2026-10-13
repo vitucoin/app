@@ -84,7 +84,7 @@ export async function submitTask(
 ): Promise<{ ok: true; submissionId: number } | { ok: false; reason: string }> {
   if (input.comment && input.comment.length > 2000) return { ok: false, reason: "Доказательство слишком длинное" };
   const remainingSubs = await pendingSubmissions(sql);
-  if (remainingSubs.length >= 200) return { ok: false, reason: "Очередь занята, разберите заявки перед новыми откликами" };
+  if (remainingSubs.length >= 200) return { ok: false, reason: "Очередь занята: администрация разбирает отклики, попробуйте позже" };
   const tasks = await sql.all<TaskRow>("SELECT * FROM tasks WHERE id = ? LIMIT 1", input.taskId);
   const task = tasks[0];
   if (!task) return { ok: false, reason: "Задание не найдено" };
@@ -99,7 +99,7 @@ export async function submitTask(
     input.taskId,
     input.accountId,
   );
-  if (existing.length && existing[0]!.status === "pending") return { ok: false, reason: "У вас уже есть заявка на это задание" };
+  if (existing.length && existing[0]!.status === "pending") return { ok: false, reason: "У вас уже есть отклик на это задание" };
   if (existing.length && existing[0]!.status === "approved") return { ok: false, reason: "Вы уже выполнили это задание" };
 
   // После отклонения можно откликнуться снова: UNIQUE(task_id, account_id) не позволяет
@@ -116,7 +116,7 @@ export async function submitTask(
       ts,
       prev.id,
     );
-    if (u.changes !== 1) return { ok: false, reason: "Не удалось подать заявку" };
+    if (u.changes !== 1) return { ok: false, reason: "Не удалось подать отклик" };
     return { ok: true, submissionId: prev.id };
   }
 
@@ -129,13 +129,13 @@ export async function submitTask(
     input.comment,
     ts,
   );
-  if (r.changes !== 1) return { ok: false, reason: "Не удалось подать заявку" };
+  if (r.changes !== 1) return { ok: false, reason: "Не удалось подать отклик" };
   const rows = await sql.all<SubmissionRow>("SELECT id FROM task_submissions ORDER BY id DESC LIMIT 1");
   return { ok: true, submissionId: rows[0]!.id };
 }
 
 /**
- * Приёмка задания: одна транзакция — статус заявки, счётчик мест, начисление, аудит.
+ * Приёмка задания: одна транзакция — статус отклика, счётчик мест, начисление, аудит.
  * Повторное одобрение отклоняется; места не уходят в минус.
  */
 export async function reviewSubmission(
@@ -146,8 +146,8 @@ export async function reviewSubmission(
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
   const subs = await sql.all<SubmissionRow>("SELECT * FROM task_submissions WHERE id = ? LIMIT 1", input.submissionId);
   const sub = subs[0];
-  if (!sub) return { ok: false, reason: "Заявка не найдена" };
-  if (sub.status !== "pending") return { ok: false, reason: "Заявка уже разобрана" };
+  if (!sub) return { ok: false, reason: "Отклик не найден" };
+  if (sub.status !== "pending") return { ok: false, reason: "Отклик уже разобран" };
 
   const tasks = await sql.all<TaskRow>("SELECT * FROM tasks WHERE id = ? LIMIT 1", sub.task_id);
   const task = tasks[0]!;
@@ -181,7 +181,7 @@ export async function reviewSubmission(
     { sql: "INSERT INTO task_reward_queue (submission_id, status, created_at) VALUES (?, 'pending', ?)", params: [input.submissionId, ts] },
     { sql: "INSERT INTO audit_log (ts, actor_id, action, target_id, detail) VALUES (?, ?, 'review', ?, ?)", params: [ts, input.reviewerId, input.submissionId, `approved task=${task.id} price=${task.price}; reward queued`] },
   ]);
-  if (results[0]?.changes !== 1 || results[1]?.changes !== 1) return { ok: false, reason: "Заявка уже разобрана или места закончились" };
+  if (results[0]?.changes !== 1 || results[1]?.changes !== 1) return { ok: false, reason: "Отклик уже разобран или места закончились" };
   return { ok: true };
 }
 
