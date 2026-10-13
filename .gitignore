@@ -22,5 +22,7 @@ tmp/
 # редакторы и ОС
 .vscode/
 .idea/
+.serena/
+.codebase-memory/
 Thumbs.db
 Desktop.ini

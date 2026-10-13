@@ -21,19 +21,18 @@ export function canUseTestGrant(acc: AccountRow | null, testMode: boolean): bool
 
 /** Движение витов — только owner. Админ не двигает баланс ни одним способом. */
 export function assertOwner(acc: AccountRow | null): AccountRow {
-  if (!acc || acc.role !== "owner") throw new DomainError("недостаточно прав: это действие доступно только владельцу", 403);
+  if (!acc || acc.role !== "owner") throw new DomainError("Недостаточно прав: это действие доступно только владельцу", 403);
   return acc;
 }
 
 export function assertModerator(acc: AccountRow | null): AccountRow {
-  if (!acc || (acc.role !== "owner" && acc.role !== "admin")) throw new DomainError("недостаточно прав: нужно право модерации", 403);
+  if (!acc || (acc.role !== "owner" && acc.role !== "admin")) throw new DomainError("Недостаточно прав: нужно право модерации", 403);
   return acc;
 }
 
 export function assertActive(acc: AccountRow | null): AccountRow {
-  if (!acc) throw new DomainError("участник не найден", 403);
-  if (acc.deleted_at !== null) throw new DomainError("участник удалён", 403);
-  if (acc.frozen_at !== null) throw new DomainError(`аккаунт заморожен: ${acc.frozen_reason ?? "без причины"}`, 403);
+  if (!acc) throw new DomainError("Участник не найден", 403);
+  if (acc.deleted_at !== null) throw new DomainError("Участник удалён", 403);
   return acc;
 }
 

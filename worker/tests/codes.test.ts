@@ -44,7 +44,7 @@ describe("промокоды и QR", () => {
     const first = await activateCode(sql, opts, { code: code.code, accountId: a.id, accountCreatedAt: a.created_at, opId: "op1" }, T0 + 10);
     expect(first.ok).toBe(true);
     const second = await activateCode(sql, opts, { code: code.code, accountId: a.id, accountCreatedAt: a.created_at, opId: "op2" }, T0 + 20);
-    expect(second).toEqual({ ok: false, reason: "этот код уже активирован вами" });
+    expect(second).toEqual({ ok: false, reason: "Этот код уже активирован вами" });
     expect(await balanceOf(sql, a.id)).toBe(50);
   });
 
@@ -52,7 +52,7 @@ describe("промокоды и QR", () => {
     const { sql, rand, owner, a } = await setup();
     const code = await createCode(sql, rand, { kind: "promo", value: 50, maxActivations: 10, hours: 1, label: null, createdBy: owner.id }, T0);
     const r = await activateCode(sql, opts, { code: code.code, accountId: a.id, accountCreatedAt: a.created_at, opId: "op1" }, T0 + 7200);
-    expect(r).toEqual({ ok: false, reason: "код исчерпан, истёк или не существует" });
+    expect(r).toEqual({ ok: false, reason: "Код исчерпан, истёк или не существует" });
     expect(await balanceOf(sql, a.id)).toBe(0);
   });
 
@@ -68,7 +68,7 @@ describe("промокоды и QR", () => {
     const { sql, rand, owner, a } = await setup();
     const code = await createCode(sql, rand, { kind: "promo", value: 200, maxActivations: 10, hours: 24, label: null, createdBy: owner.id }, T0);
     const r = await activateCode(sql, { ...opts, capDay: 100 }, { code: code.code, accountId: a.id, accountCreatedAt: a.created_at, opId: "op1" }, T0 + 10);
-    expect(r).toEqual({ ok: false, reason: "исчерпан суточный лимит начисления" });
+    expect(r).toEqual({ ok: false, reason: "Исчерпан суточный лимит начисления" });
     const rows = await sql.all<{ used_count: number }>("SELECT used_count FROM codes WHERE id = ?", code.id);
     expect(rows[0]!.used_count).toBe(0);
   });
@@ -96,6 +96,6 @@ describe("промокоды и QR", () => {
     }
     const code3 = await createCode(sql, rand, { kind: "qr", value: 10, maxActivations: 10, hours: 24, label: null, createdBy: owner.id }, T0);
     const r3 = await activateCode(sql, small, { code: code3.code, accountId: a.id, accountCreatedAt: a.created_at, opId: "op3" }, T0 + 40);
-    expect(r3).toEqual({ ok: false, reason: "лимит активаций QR на сезон исчерпан" });
+    expect(r3).toEqual({ ok: false, reason: "Лимит активаций QR на сезон исчерпан" });
   });
 });

@@ -74,7 +74,7 @@ export async function register(
       return acc!;
     }
   }
-  throw new DomainError("не удалось выдать уникальный логин");
+  throw new DomainError("Не удалось выдать уникальный логин");
 }
 
 /** Фиксированный владелец восстанавливается и в уже созданном аккаунте. */
@@ -88,16 +88,6 @@ export async function ensureConfiguredOwner(sql: Sql, acc: AccountRow, ts: numbe
 export async function balanceOf(sql: Sql, accountId: number): Promise<number> {
   const rows = await sql.all<{ balance: number }>("SELECT balance FROM balances WHERE account_id = ?", accountId);
   return rows[0]?.balance ?? 0;
-}
-
-export async function freeze(sql: Sql, actorId: number, accountId: number, reason: string, ts: number): Promise<void> {
-  await sql.run("UPDATE accounts SET frozen_at = ?, frozen_reason = ? WHERE id = ?", ts, reason, accountId);
-  await audit(sql, ts, actorId, "freeze", accountId, reason);
-}
-
-export async function unfreeze(sql: Sql, actorId: number, accountId: number, ts: number): Promise<void> {
-  await sql.run("UPDATE accounts SET frozen_at = NULL, frozen_reason = NULL WHERE id = ?", accountId);
-  await audit(sql, ts, actorId, "unfreeze", accountId, null);
 }
 
 export async function setRole(sql: Sql, actorId: number, accountId: number, role: string, isDuty: number, ts: number): Promise<void> {

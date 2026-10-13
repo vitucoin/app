@@ -7,7 +7,7 @@ import type { Settings } from "../settings";
 import { nowSec } from "../time";
 import { verifyInitData } from "../auth/initdata";
 import { assertActive, assertModerator, assertOwner, canRepair } from "../domain/roles";
-import { balanceOf, ensureConfiguredOwner, findByLogin, findByTgId, freeze, unfreeze } from "../domain/accounts";
+import { balanceOf, ensureConfiguredOwner, findByLogin, findByTgId } from "../domain/accounts";
 import { accrue, correct, history, integrityCheck, transfer } from "../domain/money";
 import { activateCode, codeActivations, createCode, listCodes } from "../domain/codes";
 import { createTask, listOpenTasks, pendingSubmissions, pendingTaskRewards, reviewSubmission, submitTask, grantApprovedTaskReward } from "../domain/tasks";
@@ -46,11 +46,11 @@ export function buildApi(deps: ApiDeps): Hono {
 
   async function auth(c: Context): Promise<{ ok: true; acc: AccountRow } | { ok: false; status: 401 | 403; message: string }> {
     const raw = c.req.header("X-Init-Data") ?? "";
-    if (!raw) return { ok: false, status: 401, message: "нет initData" };
+    if (!raw) return { ok: false, status: 401, message: "Нет initData" };
     const v = await verifyInitData(raw, deps.botToken, nowSec());
     if (!v.ok) return { ok: false, status: 401, message: v.reason };
     const acc = await findByTgId(deps.sql, v.data.user.id);
-    if (!acc || acc.deleted_at !== null) return { ok: false, status: 403, message: "участник не зарегистрирован или удалён" };
+    if (!acc || acc.deleted_at !== null) return { ok: false, status: 403, message: "Участник не зарегистрирован или удалён" };
     return { ok: true, acc: await ensureConfiguredOwner(deps.sql, acc, nowSec()) };
   }
 
@@ -86,7 +86,7 @@ export function buildApi(deps: ApiDeps): Hono {
         return c.json(out);
       } catch (e) {
         if (e instanceof DomainError) return c.json({ error: e.message }, e.status as 400 | 403);
-        if (/insufficient funds/.test(String((e as Error).message ?? e))) return c.json({ error: "недостаточно витов" }, 400);
+        if (/insufficient funds/.test(String((e as Error).message ?? e))) return c.json({ error: "Недостаточно витов" }, 400);
         throw e;
       }
     };
@@ -128,10 +128,10 @@ export function buildApi(deps: ApiDeps): Hono {
   }));
 
   app.post("/api/transfer", withUser(async ({ sql, flags, settings, acc, ts }, body) => {
-    if (!(await isModuleOn(flags, "transfers"))) throw new DomainError("переводы временно отключены: идут технические работы, ваши виты на месте");
+    if (!(await isModuleOn(flags, "transfers"))) throw new DomainError("Переводы временно отключены: идут технические работы, ваши виты на месте");
     const target = await findByLogin(sql, String(body.login ?? ""));
     const amount = Number(body.amount);
-    if (!target || target.deleted_at !== null) throw new DomainError("получатель не найден");
+    if (!target || target.deleted_at !== null) throw new DomainError("Получатель не найден");
     assertActive(target);
     if (!Number.isInteger(amount) || amount < settings.transferMin) throw new DomainError(`сумма — целое не меньше ${settings.transferMin}`);
     const rate = await checkTransferRate(flags, settings, acc.id, target.id, ts);
@@ -143,7 +143,7 @@ export function buildApi(deps: ApiDeps): Hono {
   }));
 
   app.post("/api/promo", withUser(async ({ sql, flags, settings, acc, ts }, body) => {
-    if (!(await isModuleOn(flags, "promo"))) throw new DomainError("активация кодов временно отключена");
+    if (!(await isModuleOn(flags, "promo"))) throw new DomainError("Активация кодов временно отключена");
     const code = String(body.code ?? "");
     const r = await activateCode(sql, { ...caps(settings), qrOldPercent: settings.qrOldPercent, qrUsesPerAccount: settings.qrUsesPerAccount, qrNewUserHours: settings.qrNewUserHours }, { code, accountId: acc.id, accountCreatedAt: acc.created_at, opId: `api:promo:${acc.id}:${code}:${ts}` }, ts, telegramCreditNotifier(sql, deps.botToken));
     if (!r.ok) throw new DomainError(r.reason);
@@ -194,14 +194,14 @@ export function buildApi(deps: ApiDeps): Hono {
   app.get("/api/tasks", withUser(async ({ sql, ts }) => ({ items: await listOpenTasks(sql, ts) })));
 
   app.post("/api/tasks/:id/submit", withUser(async ({ sql, acc, ts }, body, params) => {
-    if (!(await isModuleOn(deps.flags, "tasks"))) throw new DomainError("модуль заданий отключён");
+    if (!(await isModuleOn(deps.flags, "tasks"))) throw new DomainError("Модуль заданий отключён");
     const r = await submitTask(sql, { taskId: Number(params.id), accountId: acc.id, proofFileId: (body.proof_file_id as string) ?? null, comment: (body.comment as string) ?? null }, ts);
     if (!r.ok) throw new DomainError(r.reason);
     return { ok: true, submission_id: r.submissionId };
   }));
 
   app.post("/api/reports", withUser(async ({ sql, acc, ts }, body) => {
-    if (!(await isModuleOn(deps.flags, "reports"))) throw new DomainError("приём обращений временно отключён");
+    if (!(await isModuleOn(deps.flags, "reports"))) throw new DomainError("Приём обращений временно отключён");
     const rep = await createReport(sql, { accountId: acc.id, tag: String(body.tag ?? ""), text: (body.text as string) ?? null, refKind: (body.ref_kind as string) ?? null, refId: body.ref_id != null ? Number(body.ref_id) : null }, ts);
     await telegramAdminNotifier(sql, deps.botToken, deps.settings.adminChatId, `Новая жалоба ${rep.tag} #${rep.number}`);
     return { ok: true, number: rep.number };
@@ -236,7 +236,7 @@ export function buildApi(deps: ApiDeps): Hono {
   }));
 
   app.post("/api/admin/tasks", withAdmin(async ({ sql, acc, ts, settings }, body) => {
-    if (!(await isModuleOn(deps.flags, "tasks"))) throw new DomainError("модуль заданий отключён");
+    if (!(await isModuleOn(deps.flags, "tasks"))) throw new DomainError("Модуль заданий отключён");
     const ranges = { small: settings.taskPriceSmall, medium: settings.taskPriceMedium, large: settings.taskPriceLarge };
     const t = await createTask(sql, ranges, {
       title: String(body.title ?? ""),
@@ -254,8 +254,8 @@ export function buildApi(deps: ApiDeps): Hono {
   app.get("/api/admin/codes", withAdmin(async ({ sql, acc }, body, params, query) => ({ items: await listCodes(sql, query.all === "true" ? null : acc.id) })));
 
   app.post("/api/admin/codes", withAdmin(async ({ sql, acc, ts, rand }, body) => {
-    if (acc.role !== "owner" && acc.role !== "admin") throw new DomainError("недостаточно прав: генерация кодов доступна владельцу и администратору", 403);
-    if (!(await isModuleOn(deps.flags, "promo"))) throw new DomainError("модуль кодов отключён");
+    if (acc.role !== "owner" && acc.role !== "admin") throw new DomainError("Недостаточно прав: генерация кодов доступна владельцу и администратору", 403);
+    if (!(await isModuleOn(deps.flags, "promo"))) throw new DomainError("Модуль кодов отключён");
     const row = await createCode(sql, rand, {
       kind: body.kind === "qr" ? "qr" : "promo",
       value: Number(body.value),
@@ -274,9 +274,9 @@ export function buildApi(deps: ApiDeps): Hono {
     const name = String(body.module ?? "");
     const on = body.on === true;
     if (name === "readonly") {
-      if (!canRepair(ctx.acc)) throw new DomainError("рубильник доступен владельцу и дежурному");
+      if (!canRepair(ctx.acc)) throw new DomainError("Рубильник доступен владельцу и дежурному");
     } else if (ctx.acc.role !== "owner") {
-      throw new DomainError("модулями управляет только владелец");
+      throw new DomainError("Модулями управляет только владелец");
     }
     await setFlag(ctx.flags, name as never, on, ctx.settings.repairTimeoutMinutes);
     await audit(ctx.sql, ctx.ts, ctx.acc.id, on ? "repair_on" : "repair_off", null, `flag=${name}`);
@@ -311,10 +311,10 @@ export function buildApi(deps: ApiDeps): Hono {
   app.post("/api/admin/grant", withAdmin(async ({ sql, acc, ts, settings }, body) => {
     assertOwner(acc);
     const target = await findByLogin(sql, String(body.login ?? ""));
-    if (!target) throw new DomainError("участник не найден");
+    if (!target) throw new DomainError("Участник не найден");
     const amount = Number(body.amount);
     const reason = String(body.reason ?? "");
-    if (!Number.isInteger(amount) || amount <= 0 || !reason) throw new DomainError("нужны целая положительная сумма и причина");
+    if (!Number.isInteger(amount) || amount <= 0 || !reason) throw new DomainError("Нужны целая положительная сумма и причина");
     const r = await accrue(sql, caps(settings), { toId: target.id, amount, kind: "accrual", reason, ref: null, actorId: acc.id, opId: `api:grant:${acc.id}:${target.id}:${amount}:${ts}` }, ts);
     if (!r.ok) throw new DomainError(r.reason);
     return { ok: true };
@@ -323,22 +323,11 @@ export function buildApi(deps: ApiDeps): Hono {
   app.post("/api/admin/correct", withAdmin(async ({ sql, acc, ts, settings }, body) => {
     assertOwner(acc);
     const target = await findByLogin(sql, String(body.login ?? ""));
-    if (!target) throw new DomainError("участник не найден");
+    if (!target) throw new DomainError("Участник не найден");
     const amount = Number(body.amount);
     const r = await correct(sql, caps(settings), { accountId: target.id, amount, reason: String(body.reason ?? ""), actorId: acc.id, opId: `api:corr:${acc.id}:${target.id}:${ts}` }, ts, amount > 0 ? telegramCreditNotifier(sql, deps.botToken) : undefined);
     if (!r.ok) throw new DomainError(r.reason);
     return { ok: true };
-  }));
-
-  app.post("/api/admin/freeze", withAdmin(async ({ sql, acc, ts }, body) => {
-    const target = await findByLogin(sql, String(body.login ?? ""));
-    if (!target) throw new DomainError("участник не найден");
-    if (target.frozen_at !== null) {
-      await unfreeze(sql, acc.id, target.id, ts);
-      return { ok: true, frozen: false };
-    }
-    await freeze(sql, acc.id, target.id, String(body.reason ?? "заморозка модератором"), ts);
-    return { ok: true, frozen: true };
   }));
 
   return app;

@@ -26,8 +26,8 @@ export interface TransferResult {
  * целостности считала бы сумму вдвое. Одна строка сохраняет все инварианты.
  */
 export async function transfer(sql: Sql, input: TransferInput, opId: string, ts: number, notify?: CreditNotifier): Promise<TransferResult> {
-  if (!Number.isInteger(input.amount) || input.amount <= 0) throw new DomainError("сумма должна быть целым положительным числом");
-  if (input.fromId === input.toId) throw new DomainError("нельзя перевести самому себе");
+  if (!Number.isInteger(input.amount) || input.amount <= 0) throw new DomainError("Сумма должна быть целым положительным числом");
+  if (input.fromId === input.toId) throw new DomainError("Нельзя перевести самому себе");
 
   await sql.batch([
     {
@@ -72,21 +72,21 @@ export async function accrueChecks(
   const season = await sql.all<{ total: number }>(
     `SELECT COALESCE(SUM(amount),0) AS total FROM ledger WHERE kind IN ('accrual','bonus')`,
   );
-  if ((season[0]?.total ?? 0) + amount > opts.capSeason) return { ok: false, reason: "исчерпан сезонный лимит эмиссии" };
+  if ((season[0]?.total ?? 0) + amount > opts.capSeason) return { ok: false, reason: "Исчерпан сезонный лимит эмиссии" };
 
   const month = await sql.all<{ total: number }>(
     "SELECT total FROM accrual_counters WHERE account_id = ? AND period = ?",
     toId,
     mKey,
   );
-  if ((month[0]?.total ?? 0) + amount > opts.capMonth) return { ok: false, reason: "исчерпан месячный лимит начисления" };
+  if ((month[0]?.total ?? 0) + amount > opts.capMonth) return { ok: false, reason: "Исчерпан месячный лимит начисления" };
 
   const day = await sql.all<{ total: number }>(
     "SELECT total FROM accrual_counters WHERE account_id = ? AND period = ?",
     toId,
     dKey,
   );
-  if ((day[0]?.total ?? 0) + amount > opts.capDay) return { ok: false, reason: "исчерпан суточный лимит начисления" };
+  if ((day[0]?.total ?? 0) + amount > opts.capDay) return { ok: false, reason: "Исчерпан суточный лимит начисления" };
 
   return { ok: true };
 }
@@ -126,7 +126,7 @@ export async function accrue(
   ts: number,
   notify?: CreditNotifier,
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
-  if (!Number.isInteger(input.amount) || input.amount <= 0) throw new DomainError("сумма должна быть целым положительным числом");
+  if (!Number.isInteger(input.amount) || input.amount <= 0) throw new DomainError("Сумма должна быть целым положительным числом");
   const checks = await accrueChecks(sql, opts, input.toId, input.amount, ts);
   if (!checks.ok) return checks;
   await sql.batch(accrueStmts(input, ts));
@@ -136,7 +136,7 @@ export async function accrue(
 
 /** Только для изолированного тестового бота: не применяет экономические капы. */
 export async function testGrant(sql: Sql, input: Omit<AccrualInput, "kind" | "reason" | "ref">, ts: number): Promise<void> {
-  if (!Number.isInteger(input.amount) || input.amount <= 0) throw new DomainError("сумма должна быть целым положительным числом");
+  if (!Number.isInteger(input.amount) || input.amount <= 0) throw new DomainError("Сумма должна быть целым положительным числом");
   await sql.batch(accrueStmts({ ...input, kind: "bonus", reason: "тестовое начисление", ref: null }, ts));
 }
 
@@ -148,7 +148,7 @@ export async function correct(
   ts: number,
   notify?: CreditNotifier,
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
-  if (!Number.isInteger(input.amount) || input.amount === 0) throw new DomainError("сумма корректировки — целое, не ноль");
+  if (!Number.isInteger(input.amount) || input.amount === 0) throw new DomainError("Сумма корректировки — целое, не ноль");
   if (input.amount > 0) {
     const r = await accrue(sql, opts, {
       toId: input.accountId,
@@ -166,7 +166,7 @@ export async function correct(
   }
   const amount = -input.amount;
   const bal = await balanceOf(sql, input.accountId);
-  if (bal < amount) return { ok: false, reason: "недостаточно витов для списания корректировкой" };
+  if (bal < amount) return { ok: false, reason: "Недостаточно витов для списания корректировкой" };
   await sql.batch([
     {
       sql: `INSERT INTO ledger (ts, kind, from_id, to_id, amount, reason, ref, actor_id, op_id)

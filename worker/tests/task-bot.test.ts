@@ -34,14 +34,22 @@ function message(updateId: number, tgId: number, text: string, type: "private" =
   return { update_id: updateId, message: { message_id: updateId, date: T0, chat: { id: tgId, type }, from: { id: tgId, is_bot: false, first_name: "Test" }, text } } as never;
 }
 
+function callback(updateId: number, tgId: number, data: string) {
+  return { update_id: updateId, callback_query: { id: `cb${updateId}`, from: { id: tgId, is_bot: false, first_name: "Test" }, chat_instance: "x", data, message: { message_id: updateId, date: T0, chat: { id: tgId, type: "private" }, from: { id: 1, is_bot: true, first_name: "test" }, text: "x" } } } as never;
+}
+
 describe("Telegram workflow заданий", () => {
-  it("админ создаёт задание пошаговым диалогом с описанием", async () => {
+  it("админ создаёт задание пошаговым диалогом: категория определяется по цене, подтверждение и места — кнопками", async () => {
     const { bot, sql, admin } = await setup();
-    const parts = ["/task new", "Помочь с афишей", "Нарисовать макет", "40", "small", "required", "3"];
-    for (let i = 0; i < parts.length; i++) await bot.handleUpdate({ update_id: i + 1, message: { message_id: i + 1, date: T0, chat: { id: admin.tg_id!, type: "private" }, from: { id: admin.tg_id!, is_bot: false, first_name: "Test" }, text: parts[i], entities: i === 0 ? [{ type: "bot_command", offset: 0, length: 5 }] : undefined } } as never);
-    const tasks = await sql.all<{ title: string; description: string; price: number; slots: number; proof: string }>("SELECT * FROM tasks");
+    await bot.handleUpdate({ update_id: 1, message: { message_id: 1, date: T0, chat: { id: admin.tg_id!, type: "private" }, from: { id: admin.tg_id!, is_bot: false, first_name: "Test" }, text: "/task new", entities: [{ type: "bot_command", offset: 0, length: 5 }] } } as never);
+    await bot.handleUpdate(message(2, admin.tg_id!, "Помочь с афишей"));
+    await bot.handleUpdate(message(3, admin.tg_id!, "Нарисовать макет"));
+    await bot.handleUpdate(message(4, admin.tg_id!, "40"));
+    await bot.handleUpdate(callback(5, admin.tg_id!, "tw_proof:required"));
+    await bot.handleUpdate(callback(6, admin.tg_id!, "tw_slots:3"));
+    const tasks = await sql.all<{ title: string; description: string; price: number; slots: number; proof: string; category: string }>("SELECT * FROM tasks");
     expect(tasks).toHaveLength(1);
-    expect(tasks[0]).toMatchObject({ title: "Помочь с афишей", description: "Нарисовать макет", price: 40, slots: 3, proof: "required" });
+    expect(tasks[0]).toMatchObject({ title: "Помочь с афишей", description: "Нарисовать макет", price: 40, slots: 3, proof: "required", category: "small" });
   });
 
   it("участник откликается, присылает фото file_id, админ одобряет и участник получает уведомление без немедленного начисления", async () => {
@@ -55,7 +63,7 @@ describe("Telegram workflow заданий", () => {
 
     await bot.handleUpdate({ update_id: 22, callback_query: { id: "cb2", from: { id: admin.tg_id, is_bot: false, first_name: "Test" }, chat_instance: "x", data: `task:approve:${submitted[0]!.id}`, message: { message_id: 22, date: T0, chat: { id: admin.tg_id, type: "private" }, from: { id: 1, is_bot: true, first_name: "test" }, text: "queue" } } } as never);
     expect(await balanceOf(sql, user.id)).toBe(0);
-    expect(sent.some((m) => String(m.chatId) === String(user.tg_id) && m.text.includes("одобрено"))).toBe(true);
+    expect(sent.some((m) => String(m.chatId) === String(user.tg_id) && m.text.includes("одобрена"))).toBe(true);
     expect(await sql.all("SELECT id FROM task_reward_queue WHERE submission_id = ? AND status = 'pending'", submitted[0]!.id)).toHaveLength(1);
   });
 

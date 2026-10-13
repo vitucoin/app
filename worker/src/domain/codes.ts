@@ -28,8 +28,8 @@ export interface CreateCodeInput {
 }
 
 export async function createCode(sql: Sql, rand: () => number, input: CreateCodeInput, ts: number): Promise<CodeRow> {
-  if (!Number.isInteger(input.value) || input.value <= 0) throw new DomainError("значение кода — целое положительное число");
-  if (!Number.isInteger(input.maxActivations) || input.maxActivations <= 0) throw new DomainError("число активаций — целое положительное");
+  if (!Number.isInteger(input.value) || input.value <= 0) throw new DomainError("Значение кода — целое положительное число");
+  if (!Number.isInteger(input.maxActivations) || input.maxActivations <= 0) throw new DomainError("Число активаций — целое положительное");
   for (let attempt = 0; attempt < 20; attempt++) {
     const code = generateCode(rand);
     const r = await sql.run(
@@ -50,7 +50,7 @@ export async function createCode(sql: Sql, rand: () => number, input: CreateCode
       return rows[0]!;
     }
   }
-  throw new DomainError("не удалось выдать уникальный код");
+  throw new DomainError("Не удалось выдать уникальный код");
 }
 
 export interface ActivateOpts extends AccrualOpts {
@@ -84,7 +84,7 @@ export async function activateCode(
     code,
     ts,
   );
-  if (reserve.changes === 0) return { ok: false, reason: "код исчерпан, истёк или не существует" };
+  if (reserve.changes === 0) return { ok: false, reason: "Код исчерпан, истёк или не существует" };
 
   const rows = await sql.all<CodeRow>("SELECT * FROM codes WHERE code = ? LIMIT 1", code);
   const row = rows[0]!;
@@ -100,7 +100,7 @@ export async function activateCode(
   );
   if (already.length) {
     await rollback();
-    return { ok: false, reason: "этот код уже активирован вами" };
+    return { ok: false, reason: "Этот код уже активирован вами" };
   }
 
   if (row.kind === "qr") {
@@ -111,7 +111,7 @@ export async function activateCode(
     );
     if ((uses[0]?.n ?? 0) >= opts.qrUsesPerAccount) {
       await rollback();
-      return { ok: false, reason: "лимит активаций QR на сезон исчерпан" };
+      return { ok: false, reason: "Лимит активаций QR на сезон исчерпан" };
     }
   }
 
@@ -122,7 +122,7 @@ export async function activateCode(
   const amount = isNewUser ? row.value : Math.floor((row.value * opts.qrOldPercent) / 100);
   if (amount <= 0) {
     await rollback();
-    return { ok: false, reason: "награда за код для зарегистрированных равна нулю" };
+    return { ok: false, reason: "Награда за код для зарегистрированных равна нулю" };
   }
 
   const checks = await accrueChecks(sql, opts, input.accountId, amount, ts);

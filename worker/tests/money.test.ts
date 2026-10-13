@@ -103,7 +103,7 @@ describe("капы начисления", () => {
   it("суточный кап: начисления нет", async () => {
     const { sql, a } = await setup();
     const r = await accrue(sql, { ...caps, capDay: 50 }, { toId: a.id, amount: 60, kind: "accrual", reason: "x", ref: null, actorId: null, opId: "op1" }, T0);
-    expect(r).toEqual({ ok: false, reason: "исчерпан суточный лимит начисления" });
+    expect(r).toEqual({ ok: false, reason: "Исчерпан суточный лимит начисления" });
     expect(await balanceOf(sql, a.id)).toBe(0);
   });
 
@@ -113,7 +113,7 @@ describe("капы начисления", () => {
     const monthOnly = { ...caps, capDay: 100000 };
     await accrue(sql, monthOnly, { toId: a.id, amount: 900, kind: "accrual", reason: "x", ref: null, actorId: null, opId: "op1" }, T0);
     const r = await accrue(sql, monthOnly, { toId: a.id, amount: 200, kind: "accrual", reason: "y", ref: null, actorId: null, opId: "op2" }, T0);
-    expect(r).toEqual({ ok: false, reason: "исчерпан месячный лимит начисления" });
+    expect(r).toEqual({ ok: false, reason: "Исчерпан месячный лимит начисления" });
   });
 
   it("сезонный кап на систему", async () => {
@@ -153,7 +153,7 @@ describe("корректировка владельца", () => {
   it("списание корректировкой больше баланса отклоняется", async () => {
     const { sql, a } = await setup();
     const r = await correct(sql, caps, { accountId: a.id, amount: -10, reason: "x", actorId: 1, opId: "c1" }, T0);
-    expect(r).toEqual({ ok: false, reason: "недостаточно витов для списания корректировкой" });
+    expect(r).toEqual({ ok: false, reason: "Недостаточно витов для списания корректировкой" });
   });
 });
 

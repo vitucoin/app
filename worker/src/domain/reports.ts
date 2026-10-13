@@ -22,7 +22,7 @@ export async function createReport(
   input: { accountId: number; tag: string; text: string | null; refKind: string | null; refId: number | null },
   ts: number,
 ): Promise<ReportRow> {
-  if (!input.tag) throw new DomainError("сначала выберите тэг обращения");
+  if (!input.tag) throw new DomainError("Сначала выберите тэг обращения");
   const r = await sql.run(
     `INSERT INTO reports (number, account_id, tag, text, ref_kind, ref_id, status, created_at)
      VALUES ((SELECT 'R-' || printf('%06d', COALESCE(MAX(id),0)+1) FROM reports), ?, ?, ?, ?, ?, 'new', ?)`,
@@ -33,7 +33,7 @@ export async function createReport(
     input.refId,
     ts,
   );
-  if (r.changes !== 1) throw new DomainError("не удалось создать обращение");
+  if (r.changes !== 1) throw new DomainError("Не удалось создать обращение");
   const rows = await sql.all<ReportRow>("SELECT * FROM reports ORDER BY id DESC LIMIT 1");
   return rows[0]!;
 }
@@ -43,7 +43,7 @@ export async function answerReport(
   input: { reportId: number; answer: string; byId: number },
   ts: number,
 ): Promise<ReportRow> {
-  if (!input.answer) throw new DomainError("ответ не может быть пустым");
+  if (!input.answer) throw new DomainError("Ответ не может быть пустым");
   const r = await sql.run(
     "UPDATE reports SET status = 'answered', answer = ?, answered_by = ?, answered_at = ? WHERE id = ? AND status IN ('new','in_progress')",
     input.answer,
@@ -51,7 +51,7 @@ export async function answerReport(
     ts,
     input.reportId,
   );
-  if (r.changes !== 1) throw new DomainError("обращение не найдено");
+  if (r.changes !== 1) throw new DomainError("Обращение не найдено");
   await audit(sql, ts, input.byId, "report_answer", input.reportId, input.answer);
   const rows = await sql.all<ReportRow>("SELECT * FROM reports WHERE id = ? LIMIT 1", input.reportId);
   return rows[0]!;
@@ -59,7 +59,7 @@ export async function answerReport(
 
 export async function claimReport(sql: Sql, reportId: number, byId: number, ts: number): Promise<ReportRow> {
   const r = await sql.run("UPDATE reports SET status = 'in_progress' WHERE id = ? AND status = 'new'", reportId);
-  if (r.changes !== 1) throw new DomainError("обращение уже взято в работу или закрыто");
+  if (r.changes !== 1) throw new DomainError("Обращение уже взято в работу или закрыто");
   await audit(sql, ts, byId, "report_claim", reportId, null);
   const rows = await sql.all<ReportRow>("SELECT * FROM reports WHERE id = ?", reportId);
   return rows[0]!;
@@ -67,7 +67,7 @@ export async function claimReport(sql: Sql, reportId: number, byId: number, ts: 
 
 export async function closeReport(sql: Sql, reportId: number, byId: number, ts: number): Promise<ReportRow> {
   const r = await sql.run("UPDATE reports SET status = 'closed' WHERE id = ? AND status IN ('new','in_progress','answered')", reportId);
-  if (r.changes !== 1) throw new DomainError("обращение уже закрыто или не найдено");
+  if (r.changes !== 1) throw new DomainError("Обращение уже закрыто или не найдено");
   await audit(sql, ts, byId, "report_close", reportId, null);
   const rows = await sql.all<ReportRow>("SELECT * FROM reports WHERE id = ?", reportId);
   return rows[0]!;
