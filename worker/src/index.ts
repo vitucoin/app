@@ -12,7 +12,9 @@ import { claimUpdate } from "./domain/ops";
 import { audit } from "./audit";
 
 function makeBot(env: Env) {
-  const bot = new Bot(env.BOT_TOKEN);
+  // TG_API_ROOT задаётся только в локальной разработке (мок api.telegram.org);
+  // в проде переменная не установлена и grammy использует стандартный адрес.
+  const bot = new Bot(env.BOT_TOKEN, env.TG_API_ROOT ? { client: { apiRoot: env.TG_API_ROOT } } : undefined);
   // Пользователь мог заблокировать бота или удалить чат: ошибка отправки
   // не должна ронять вебхук в 500, иначе Telegram будет повторять апдейт.
   bot.catch((err) => {

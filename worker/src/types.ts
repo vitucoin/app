@@ -5,6 +5,8 @@ export interface Env {
   WEBHOOK_SECRET: string;
   ADMIN_KEY: string;
   TEST_MODE?: string;
+  /** Только локальная разработка: базовый адрес API Telegram (мок). В проде не задан. */
+  TG_API_ROOT?: string;
 }
 
 export interface SqlResult {
