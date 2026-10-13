@@ -3,7 +3,7 @@ import type { Env } from "./types";
 import { d1Sql } from "./types";
 import { nowSec } from "./time";
 import { loadSettings } from "./settings";
-import { kvFlagStore, kvWizardStore } from "./flags";
+import { kvFlagStore } from "./flags";
 import { secureRand } from "./logins";
 import { ensureSystemAccounts } from "./domain/accounts";
 import { registerHandlers } from "./bot/handlers";
@@ -21,6 +21,62 @@ function makeBot(env: Env) {
     console.error("bot error:", msg);
   });
   return bot;
+}
+
+interface BotCommandEntry {
+  command: string;
+  description: string;
+}
+
+/** Базовое меню — то, что видит обычный участник. */
+function userCommands(_testMode = false): BotCommandEntry[] {
+  return [
+    { command: "start", description: "Регистрация и приветствие" },
+    { command: "me", description: "Логин, роль и баланс" },
+    { command: "send", description: "Перевести виты" },
+    { command: "history", description: "Последние операции" },
+    { command: "promo", description: "Активировать код" },
+    { command: "tasks", description: "Задания школы с наградой" },
+    { command: "market", description: "Задания участников за виты" },
+    { command: "market_new", description: "Предложить задание на рынок" },
+    { command: "myorders", description: "Мои заказы и заявки рынка" },
+    { command: "search", description: "Найти участника по логину" },
+    { command: "profile", description: "Профиль и репутация" },
+    { command: "report", description: "Обращение к администрации" },
+    { command: "myreports", description: "Мои обращения и ответы" },
+    { command: "delme", description: "Удалить свой аккаунт" },
+    { command: "help", description: "Все команды" },
+  ];
+}
+
+/** Меню администратора: базовое плюс модерация. */
+function adminCommands(testMode: boolean): BotCommandEntry[] {
+  return [
+    ...userCommands(testMode).filter((c) => c.command !== "help"),
+    { command: "admin", description: "Очереди: жалобы, заявки, рынок" },
+    { command: "queue", description: "Заявки на задания и начисления" },
+    { command: "reports", description: "Жалобы по темам" },
+    { command: "task", description: "Создать задание, очередь заявок" },
+    { command: "help", description: "Все команды" },
+  ];
+}
+
+/** Меню владельца: всё, включая движение витов и управление модулями. */
+function ownerCommands(testMode: boolean): BotCommandEntry[] {
+  return [
+    ...adminCommands(testMode).filter((c) => c.command !== "help"),
+    { command: "code", description: "Создать QR или промокод" },
+    { command: "codes", description: "Список всех кодов" },
+    { command: "grant", description: "Начислить виты участнику" },
+    { command: "correct", description: "Корректировка баланса" },
+    { command: "role", description: "Назначить роль" },
+    { command: "stats", description: "Статистика системы" },
+    { command: "flags", description: "Состояние модулей" },
+    { command: "flag", description: "Включить или выключить модуль" },
+    { command: "repair", description: "Аварийный режим" },
+    ...(testMode ? [{ command: "testgrant", description: "Тестовое начисление себе" }] : []),
+    { command: "help", description: "Все команды" },
+  ];
 }
 
 export default {
@@ -41,93 +97,18 @@ export default {
         secret_token: env.WEBHOOK_SECRET,
         drop_pending_updates: false,
       });
-      await bot.api.setMyCommands([
-        { command: "start", description: "регистрация" },
-        { command: "me", description: "логин и баланс" },
-        { command: "balance", description: "баланс" },
-        { command: "send", description: "перевод" },
-        { command: "history", description: "история" },
-        { command: "promo", description: "активация кода" },
-        { command: "tasks", description: "задания" },
-        { command: "market", description: "рынок заданий" },
-        { command: "market_new", description: "выложить задание на рынок" },
-        { command: "profile", description: "профиль" },
-        { command: "admin", description: "админские очереди" },
-        { command: "task", description: "задание / очередь (админ)" },
-        { command: "queue", description: "очередь рассмотрения" },
-        { command: "report", description: "обращение" },
-        { command: "myreports", description: "мои жалобы" },
-        { command: "reports", description: "очередь жалоб (админ)" },
-        { command: "code", description: "создать QR или промокод (owner)" },
-        { command: "codes", description: "список кодов (owner)" },
-        { command: "stats", description: "статистика (owner)" },
-        { command: "flags", description: "состояние модулей (owner)" },
-        { command: "flag", description: "управление модулями (owner)" },
-        { command: "role", description: "назначить роль (owner)" },
-        { command: "grant", description: "начислить виты (owner)" },
-        { command: "correct", description: "корректировка баланса (owner)" },
-        { command: "freeze", description: "заморозка участника (админ)" },
-        { command: "repair", description: "аварийный режим" },
-        { command: "help", description: "справка" },
-        ...(env.TEST_MODE === "true" ? [{ command: "testgrant", description: "тестово начислить себе" }] : []),
-      ]);
-      const owner = await sql.all<{ tg_id: number }>("SELECT tg_id FROM accounts WHERE role = 'owner' AND tg_id IS NOT NULL AND deleted_at IS NULL");
-    for (const account of owner) {
-      await bot.api.setMyCommands([
-        { command: "start", description: "регистрация" },
-        { command: "me", description: "логин и баланс" },
-        { command: "balance", description: "баланс" },
-        { command: "send", description: "перевод" },
-        { command: "history", description: "история" },
-        { command: "promo", description: "активация кода" },
-        { command: "tasks", description: "задания" },
-        { command: "market", description: "рынок заданий" },
-        { command: "market_new", description: "выложить задание на рынок" },
-        { command: "profile", description: "профиль" },
-        { command: "admin", description: "админские очереди" },
-        { command: "task", description: "создать задание / очередь" },
-        { command: "queue", description: "очередь рассмотрения" },
-        { command: "report", description: "обращение" },
-        { command: "myreports", description: "мои жалобы" },
-        { command: "reports", description: "очередь жалоб" },
-        { command: "codes", description: "список кодов" },
-        { command: "stats", description: "статистика" },
-        { command: "flags", description: "состояние модулей" },
-        { command: "flag", description: "управление модулями" },
-        { command: "role", description: "назначить роль" },
-        { command: "grant", description: "начислить виты" },
-        { command: "correct", description: "корректировка баланса" },
-        { command: "freeze", description: "заморозка участника" },
-        { command: "repair", description: "аварийный режим" },
-        { command: "help", description: "справка" },
-        ...(env.TEST_MODE === "true" ? [{ command: "testgrant", description: "тестово начислить себе" }] : []),
-      ], { scope: { type: "chat", chat_id: account.tg_id } });
-    }
+      const testMode = env.TEST_MODE === "true";
+      // Обычным участникам видно только их команды; админам и владельцу — расширенное меню.
+      await bot.api.setMyCommands(userCommands(testMode));
+      const owners = await sql.all<{ tg_id: number }>("SELECT tg_id FROM accounts WHERE role = 'owner' AND tg_id IS NOT NULL AND deleted_at IS NULL");
+      for (const account of owners) {
+        await bot.api.setMyCommands(ownerCommands(testMode), { scope: { type: "chat", chat_id: account.tg_id } });
+      }
       const moderators = await sql.all<{ tg_id: number }>("SELECT tg_id FROM accounts WHERE role = 'admin' AND tg_id IS NOT NULL AND deleted_at IS NULL");
       for (const account of moderators) {
-        await bot.api.setMyCommands([
-          { command: "start", description: "регистрация" },
-          { command: "me", description: "логин и баланс" },
-          { command: "balance", description: "баланс" },
-          { command: "send", description: "перевод" },
-          { command: "history", description: "история" },
-          { command: "promo", description: "активация кода" },
-          { command: "tasks", description: "задания" },
-        { command: "market", description: "рынок заданий" },
-        { command: "market_new", description: "выложить задание на рынок" },
-        { command: "profile", description: "профиль" },
-        { command: "admin", description: "админские очереди" },
-          { command: "task", description: "создать задание / очередь" },
-          { command: "queue", description: "очередь рассмотрения" },
-          { command: "report", description: "обращение" },
-          { command: "myreports", description: "мои жалобы" },
-          { command: "reports", description: "очередь жалоб" },
-          { command: "freeze", description: "заморозка участника" },
-          { command: "repair", description: "аварийный режим" },
-          { command: "help", description: "справка" },
-        ], { scope: { type: "chat", chat_id: account.tg_id } });
+        await bot.api.setMyCommands(adminCommands(testMode), { scope: { type: "chat", chat_id: account.tg_id } });
       }
-      return Response.json({ ok: true, bot: me.username, owner_command_scopes: owner.length, admin_command_scopes: moderators.length });
+      return Response.json({ ok: true, bot: me.username, owner_command_scopes: owners.length, admin_command_scopes: moderators.length });
     }
 
     if (url.pathname === "/webhook/telegram") {

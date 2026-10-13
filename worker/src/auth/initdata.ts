@@ -54,7 +54,7 @@ export type VerifyResult = { ok: true; data: InitData } | { ok: false; reason: s
 export async function verifyInitData(raw: string, botToken: string, nowSec: number, maxAgeSec = 86400): Promise<VerifyResult> {
   const params = parseInitData(raw);
   const hash = params.hash;
-  if (!hash) return { ok: false, reason: "нет подписи" };
+  if (!hash) return { ok: false, reason: "Нет подписи" };
 
   const dataCheckString = Object.keys(params)
     .filter((k) => k !== "hash")
@@ -64,19 +64,19 @@ export async function verifyInitData(raw: string, botToken: string, nowSec: numb
 
   const secret = await hmacSha256Bytes("WebAppData", botToken);
   const expected = await hmacSha256Hex(secret, dataCheckString);
-  if (expected !== hash) return { ok: false, reason: "подпись не совпадает" };
+  if (expected !== hash) return { ok: false, reason: "Подпись не совпадает" };
 
   const authDate = Number(params.auth_date);
-  if (!Number.isFinite(authDate)) return { ok: false, reason: "нет даты авторизации" };
+  if (!Number.isFinite(authDate)) return { ok: false, reason: "Нет даты авторизации" };
   if (nowSec - authDate > maxAgeSec) return { ok: false, reason: "initData просрочена" };
 
   let user: InitDataUser;
   try {
     user = JSON.parse(params.user ?? "{}") as InitDataUser;
   } catch {
-    return { ok: false, reason: "битое поле user" };
+    return { ok: false, reason: "Битое поле user" };
   }
-  if (!user.id) return { ok: false, reason: "нет идентификатора пользователя" };
+  if (!user.id) return { ok: false, reason: "Нет идентификатора пользователя" };
 
   return {
     ok: true,

@@ -54,7 +54,7 @@ describe("задания", () => {
     expect(await balanceOf(sql, u1.id)).toBe(40);
 
     expect(await sql.all("SELECT id FROM ledger WHERE ref = ?", `task:${task.id}:submission:${(sub as { submissionId: number }).submissionId}`)).toHaveLength(1);
-    await expect(grantApprovedTaskReward(sql, caps, { submissionId: (sub as { submissionId: number }).submissionId, ownerId: owner.id, opId: "reward-2" }, T0 + 40)).resolves.toEqual({ ok: false, reason: "начисление уже проведено" });
+    await expect(grantApprovedTaskReward(sql, caps, { submissionId: (sub as { submissionId: number }).submissionId, ownerId: owner.id, opId: "reward-2" }, T0 + 40)).resolves.toEqual({ ok: false, reason: "Начисление уже проведено" });
     await expect(sql.run("DELETE FROM task_reward_queue WHERE submission_id = ?", (sub as { submissionId: number }).submissionId)).rejects.toThrow(/append-only/);
     await expect(sql.run("UPDATE task_reward_queue SET status = 'pending' WHERE submission_id = ?", (sub as { submissionId: number }).submissionId)).rejects.toThrow(/forward-only/);
     expect(await balanceOf(sql, u1.id)).toBe(40);
@@ -85,13 +85,13 @@ describe("задания", () => {
 
     const u3 = await register(sql, DEFAULT_SETTINGS, seededRand(3), { tgId: 3, nick: "U3", tgUsername: "u3" }, T0);
     const s3 = await submitTask(sql, { taskId: task.id, accountId: u3.id, proofFileId: null, comment: null }, T0 + 30);
-    expect(s3).toEqual({ ok: false, reason: "задание закрыто" });
+    expect(s3).toEqual({ ok: false, reason: "Задание закрыто" });
   });
 
   it("обязательное подтверждение принимается текстом или фото, но пустое отклоняется", async () => {
     const { sql, owner, u1, u2, admin } = await setup();
     const task = await createTask(sql, ranges, { title: "фото обязательно", description: null, price: 60, category: "medium", proof: "required", slots: null, expiresAt: null, createdBy: owner.id }, T0);
-    expect(await submitTask(sql, { taskId: task.id, accountId: u1.id, proofFileId: null, comment: null }, T0 + 10)).toEqual({ ok: false, reason: "к этому заданию обязательно подтверждение" });
+    expect(await submitTask(sql, { taskId: task.id, accountId: u1.id, proofFileId: null, comment: null }, T0 + 10)).toEqual({ ok: false, reason: "К этому заданию обязательно подтверждение" });
     const textSubmission = await submitTask(sql, { taskId: task.id, accountId: u1.id, proofFileId: null, comment: "готово текстом" }, T0 + 11);
     expect(textSubmission.ok).toBe(true);
     const photoSubmission = await submitTask(sql, { taskId: task.id, accountId: u2.id, proofFileId: "telegram-file-id", comment: null }, T0 + 12);
@@ -105,7 +105,45 @@ describe("задания", () => {
     const task = await createTask(sql, ranges, { title: "x", description: null, price: 20, category: "small", proof: "none", slots: null, expiresAt: null, createdBy: owner.id }, T0);
     await submitTask(sql, { taskId: task.id, accountId: u1.id, proofFileId: null, comment: null }, T0 + 10);
     const second = await submitTask(sql, { taskId: task.id, accountId: u1.id, proofFileId: null, comment: null }, T0 + 11);
-    expect(second).toEqual({ ok: false, reason: "у вас уже есть заявка на это задание" });
+    expect(second).toEqual({ ok: false, reason: "У вас уже есть заявка на это задание" });
     expect(await pendingSubmissions(sql)).toHaveLength(1);
+  });
+
+  it("после отклонения можно откликнуться снова и получить одобрение", async () => {
+    const { sql, owner, admin, u1 } = await setup();
+    const task = await createTask(sql, ranges, { title: "плакат", description: null, price: 40, category: "small", proof: "optional", slots: null, expiresAt: null, createdBy: owner.id }, T0);
+    const first = await submitTask(sql, { taskId: task.id, accountId: u1.id, proofFileId: null, comment: "черновик" }, T0 + 10);
+    expect(first.ok).toBe(true);
+    const submissionId = (first as { submissionId: number }).submissionId;
+
+    const reject = await reviewSubmission(sql, caps, { submissionId, approve: false, rejectReason: "переделай", reviewerId: admin.id, opId: "rv-rej" }, T0 + 20);
+    expect(reject).toEqual({ ok: true });
+
+    const second = await submitTask(sql, { taskId: task.id, accountId: u1.id, proofFileId: null, comment: "готово" }, T0 + 30);
+    expect(second).toEqual({ ok: true, submissionId });
+
+    const pending = await pendingSubmissions(sql);
+    expect(pending).toHaveLength(1);
+    expect(pending[0]!.comment).toBe("готово");
+    expect(pending[0]!.reject_reason).toBeNull();
+
+    const approve = await reviewSubmission(sql, caps, { submissionId, approve: true, rejectReason: null, reviewerId: admin.id, opId: "rv-ok" }, T0 + 40);
+    expect(approve).toEqual({ ok: true });
+    expect(await sql.all("SELECT id FROM task_reward_queue WHERE submission_id = ? AND status = 'pending'", submissionId)).toHaveLength(1);
+    expect(await grantApprovedTaskReward(sql, caps, { submissionId, ownerId: owner.id, opId: "reward-resub" }, T0 + 50)).toEqual({ ok: true, accountId: u1.id, amount: 40 });
+    expect(await balanceOf(sql, u1.id)).toBe(40);
+  });
+
+  it("повторный разбор той же заявки отклоняется", async () => {
+    const { sql, owner, admin, u1 } = await setup();
+    const task = await createTask(sql, ranges, { title: "плакат", description: null, price: 40, category: "small", proof: "optional", slots: null, expiresAt: null, createdBy: owner.id }, T0);
+    const sub = await submitTask(sql, { taskId: task.id, accountId: u1.id, proofFileId: null, comment: null }, T0 + 10);
+    const submissionId = (sub as { submissionId: number }).submissionId;
+
+    expect(await reviewSubmission(sql, caps, { submissionId, approve: true, rejectReason: null, reviewerId: admin.id, opId: "rv1" }, T0 + 20)).toEqual({ ok: true });
+    expect(await reviewSubmission(sql, caps, { submissionId, approve: true, rejectReason: null, reviewerId: admin.id, opId: "rv2" }, T0 + 21)).toEqual({ ok: false, reason: "Заявка уже разобрана" });
+    expect(await sql.all("SELECT id FROM task_reward_queue WHERE submission_id = ?", submissionId)).toHaveLength(1);
+    const rows = await sql.all<{ taken_count: number }>("SELECT taken_count FROM tasks WHERE id = ?", task.id);
+    expect(rows[0]!.taken_count).toBe(1);
   });
 });

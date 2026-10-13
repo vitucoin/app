@@ -23,16 +23,16 @@ export async function checkTransferRate(
 ): Promise<RateResult> {
   const hourKey = `rl:tr:${fromId}:${Math.floor(ts / 3600)}`;
   const cur = Number((await store.get(hourKey)) ?? "0");
-  if (cur >= limits.transferPerHour) return { ok: false, reason: "слишком много переводов за час, попробуйте позже" };
+  if (cur >= limits.transferPerHour) return { ok: false, reason: "Слишком много переводов за час, попробуйте позже" };
 
   const pairKey = `rl:trp:${fromId}:${toId}`;
-  if ((await store.get(pairKey)) !== null) return { ok: false, reason: "этому человеку можно переводить не чаще раза в минуту" };
+  if ((await store.get(pairKey)) !== null) return { ok: false, reason: "Этому человеку можно переводить не чаще раза в минуту" };
 
   const floodKey = `rl:flood:${Math.floor(ts / 60)}`;
   const flood = Number((await store.get(floodKey)) ?? "0") + 1;
   if (flood > limits.floodTransfersPerMin) {
     await setFlag(store, "transfers", true, limits.repairTimeoutMinutes);
-    return { ok: false, reason: "переводы временно приостановлены системой" };
+    return { ok: false, reason: "Переводы временно приостановлены системой" };
   }
   return { ok: true };
 }

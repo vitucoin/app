@@ -44,13 +44,13 @@ export async function createTask(
   input: { title: string; description: string | null; price: number; category: TaskRow["category"]; proof: TaskRow["proof"]; slots: number | null; expiresAt: number | null; createdBy: number },
   ts: number,
 ): Promise<TaskRow> {
-  if (input.title.trim().length === 0) throw new DomainError("название задания обязательно");
-  if (input.title.length > 200) throw new DomainError("название задания слишком длинное");
+  if (input.title.trim().length === 0) throw new DomainError("Название задания обязательно");
+  if (input.title.length > 200) throw new DomainError("Название задания слишком длинное");
   const [lo, hi] = ranges[input.category];
   if (!Number.isInteger(input.price) || input.price < lo || input.price > hi) {
-    throw new DomainError(`цена задания категории «${input.category}» должна быть в диапазоне ${lo}–${hi} витов`);
+    throw new DomainError(`Цена задания категории «${input.category}» должна быть в диапазоне ${lo}–${hi} витов`);
   }
-  if (input.slots !== null && (!Number.isInteger(input.slots) || input.slots <= 0)) throw new DomainError("число мест — целое положительное или пусто");
+  if (input.slots !== null && (!Number.isInteger(input.slots) || input.slots <= 0)) throw new DomainError("Число мест — целое положительное или пусто");
   const r = await sql.run(
     `INSERT INTO tasks (title, description, price, category, proof, slots, taken_count, status, expires_at, created_by, created_at)
      VALUES (?, ?, ?, ?, ?, ?, 0, 'open', ?, ?, ?)`,
@@ -64,7 +64,7 @@ export async function createTask(
     input.createdBy,
     ts,
   );
-  if (r.changes !== 1) throw new DomainError("не удалось создать задание");
+  if (r.changes !== 1) throw new DomainError("Не удалось создать задание");
   const rows = await sql.all<TaskRow>("SELECT * FROM tasks ORDER BY id DESC LIMIT 1");
   await audit(sql, ts, input.createdBy, "task_create", rows[0]!.id, `${input.title} price=${input.price} cat=${input.category}`);
   return rows[0]!;
@@ -82,25 +82,43 @@ export async function submitTask(
   input: { taskId: number; accountId: number; proofFileId: string | null; comment: string | null },
   ts: number,
 ): Promise<{ ok: true; submissionId: number } | { ok: false; reason: string }> {
-  if (input.comment && input.comment.length > 2000) return { ok: false, reason: "доказательство слишком длинное" };
+  if (input.comment && input.comment.length > 2000) return { ok: false, reason: "Доказательство слишком длинное" };
   const remainingSubs = await pendingSubmissions(sql);
-  if (remainingSubs.length >= 200) return { ok: false, reason: "очередь занята, разберите заявки перед новыми откликами" };
+  if (remainingSubs.length >= 200) return { ok: false, reason: "Очередь занята, разберите заявки перед новыми откликами" };
   const tasks = await sql.all<TaskRow>("SELECT * FROM tasks WHERE id = ? LIMIT 1", input.taskId);
   const task = tasks[0];
-  if (!task) return { ok: false, reason: "задание не найдено" };
-  if (task.status !== "open") return { ok: false, reason: "задание закрыто" };
-  if (task.expires_at !== null && task.expires_at <= ts) return { ok: false, reason: "срок задания истёк" };
-  if (task.slots !== null && task.taken_count >= task.slots) return { ok: false, reason: "места на задании закончились" };
+  if (!task) return { ok: false, reason: "Задание не найдено" };
+  if (task.status !== "open") return { ok: false, reason: "Задание закрыто" };
+  if (task.expires_at !== null && task.expires_at <= ts) return { ok: false, reason: "Срок задания истёк" };
+  if (task.slots !== null && task.taken_count >= task.slots) return { ok: false, reason: "Места на задании закончились" };
   const photo = input.proofFileId !== null;
   const proofProvided = photo || Boolean(input.comment && input.comment.trim() !== "-");
-  if (task.proof === "required" && !proofProvided) return { ok: false, reason: "к этому заданию обязательно подтверждение" };
+  if (task.proof === "required" && !proofProvided) return { ok: false, reason: "К этому заданию обязательно подтверждение" };
   const existing = await sql.all<SubmissionRow>(
     "SELECT * FROM task_submissions WHERE task_id = ? AND account_id = ? LIMIT 1",
     input.taskId,
     input.accountId,
   );
-  if (existing.length && existing[0]!.status === "pending") return { ok: false, reason: "у вас уже есть заявка на это задание" };
-  if (existing.length && existing[0]!.status === "approved") return { ok: false, reason: "вы уже выполнили это задание" };
+  if (existing.length && existing[0]!.status === "pending") return { ok: false, reason: "У вас уже есть заявка на это задание" };
+  if (existing.length && existing[0]!.status === "approved") return { ok: false, reason: "Вы уже выполнили это задание" };
+
+  // После отклонения можно откликнуться снова: UNIQUE(task_id, account_id) не позволяет
+  // второй INSERT, поэтому возвращаем в pending существующую строку.
+  if (existing.length && existing[0]!.status === "rejected") {
+    const prev = existing[0]!;
+    const u = await sql.run(
+      `UPDATE task_submissions
+       SET status = 'pending', proof_file_id = ?, comment = ?, reviewed_by = NULL, reviewed_at = NULL,
+           reject_reason = NULL, created_at = ?
+       WHERE id = ?`,
+      input.proofFileId,
+      input.comment,
+      ts,
+      prev.id,
+    );
+    if (u.changes !== 1) return { ok: false, reason: "Не удалось подать заявку" };
+    return { ok: true, submissionId: prev.id };
+  }
 
   const r = await sql.run(
     `INSERT INTO task_submissions (task_id, account_id, status, proof_file_id, comment, created_at)
@@ -111,7 +129,7 @@ export async function submitTask(
     input.comment,
     ts,
   );
-  if (r.changes !== 1) return { ok: false, reason: "не удалось подать заявку" };
+  if (r.changes !== 1) return { ok: false, reason: "Не удалось подать заявку" };
   const rows = await sql.all<SubmissionRow>("SELECT id FROM task_submissions ORDER BY id DESC LIMIT 1");
   return { ok: true, submissionId: rows[0]!.id };
 }
@@ -128,14 +146,14 @@ export async function reviewSubmission(
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
   const subs = await sql.all<SubmissionRow>("SELECT * FROM task_submissions WHERE id = ? LIMIT 1", input.submissionId);
   const sub = subs[0];
-  if (!sub) return { ok: false, reason: "заявка не найдена" };
-  if (sub.status !== "pending") return { ok: false, reason: "заявка уже разобрана" };
+  if (!sub) return { ok: false, reason: "Заявка не найдена" };
+  if (sub.status !== "pending") return { ok: false, reason: "Заявка уже разобрана" };
 
   const tasks = await sql.all<TaskRow>("SELECT * FROM tasks WHERE id = ? LIMIT 1", sub.task_id);
   const task = tasks[0]!;
 
   if (!input.approve) {
-    if (!input.rejectReason) throw new DomainError("при отклонении обязательна причина");
+    if (!input.rejectReason) throw new DomainError("При отклонении обязательна причина");
     await sql.run(
       "UPDATE task_submissions SET status = 'rejected', reviewed_by = ?, reviewed_at = ?, reject_reason = ? WHERE id = ? AND status = 'pending'",
       input.reviewerId,
@@ -145,15 +163,6 @@ export async function reviewSubmission(
     );
     await audit(sql, ts, input.reviewerId, "review", input.submissionId, `rejected: ${input.rejectReason}`);
     return { ok: true };
-  }
-
-  if (!input.approve) {
-    if (!input.rejectReason) throw new DomainError("при отклонении обязательна причина");
-    const results = await sql.batch([
-      { sql: "UPDATE task_submissions SET status = 'rejected', reviewed_by = ?, reviewed_at = ?, reject_reason = ? WHERE id = ? AND status = 'pending'", params: [input.reviewerId, ts, input.rejectReason, input.submissionId] },
-      { sql: "INSERT INTO audit_log (ts, actor_id, action, target_id, detail) VALUES (?, ?, 'review', ?, ?)", params: [ts, input.reviewerId, input.submissionId, `rejected: ${input.rejectReason}`] },
-    ]);
-    return results[0]?.changes === 1 ? { ok: true } : { ok: false, reason: "заявка уже разобрана" };
   }
 
   const results = await sql.batch([
@@ -172,7 +181,7 @@ export async function reviewSubmission(
     { sql: "INSERT INTO task_reward_queue (submission_id, status, created_at) VALUES (?, 'pending', ?)", params: [input.submissionId, ts] },
     { sql: "INSERT INTO audit_log (ts, actor_id, action, target_id, detail) VALUES (?, ?, 'review', ?, ?)", params: [ts, input.reviewerId, input.submissionId, `approved task=${task.id} price=${task.price}; reward queued`] },
   ]);
-  if (results[0]?.changes !== 1 || results[1]?.changes !== 1) return { ok: false, reason: "заявка уже разобрана или места закончились" };
+  if (results[0]?.changes !== 1 || results[1]?.changes !== 1) return { ok: false, reason: "Заявка уже разобрана или места закончились" };
   return { ok: true };
 }
 
@@ -201,15 +210,15 @@ export async function grantApprovedTaskReward(
   ts: number,
 ): Promise<{ ok: true; accountId: number; amount: number } | { ok: false; reason: string }> {
   const owners = await sql.all<{ role: string }>("SELECT role FROM accounts WHERE id = ? AND deleted_at IS NULL", input.ownerId);
-  if (owners[0]?.role !== "owner") throw new DomainError("начисление за задание доступно только владельцу", 403);
+  if (owners[0]?.role !== "owner") throw new DomainError("Начисление за задание доступно только владельцу", 403);
   const rows = await sql.all<{ status: string; account_id: number; price: number; task_id: number; title: string }>(
     `SELECT q.status, s.account_id, t.price, t.id AS task_id, t.title
      FROM task_reward_queue q JOIN task_submissions s ON s.id = q.submission_id JOIN tasks t ON t.id = s.task_id
      WHERE q.submission_id = ?`, input.submissionId,
   );
   const reward = rows[0];
-  if (!reward) return { ok: false, reason: "начисление не найдено" };
-  if (reward.status !== "pending") return { ok: false, reason: "начисление уже проведено" };
+  if (!reward) return { ok: false, reason: "Начисление не найдено" };
+  if (reward.status !== "pending") return { ok: false, reason: "Начисление уже проведено" };
   const checks = await accrueChecks(sql, opts, reward.account_id, reward.price, ts);
   if (!checks.ok) return checks;
 
@@ -218,7 +227,7 @@ export async function grantApprovedTaskReward(
     ...accrueStmts({ toId: reward.account_id, amount: reward.price, kind: "accrual", reason: `задание «${reward.title}»`, ref: `task:${reward.task_id}:submission:${input.submissionId}`, actorId: input.ownerId, opId: input.opId }, ts),
     { sql: "INSERT INTO audit_log (ts, actor_id, action, target_id, detail) VALUES (?, ?, 'task_reward_grant', ?, ?)", params: [ts, input.ownerId, reward.account_id, `submission=${input.submissionId} task=${reward.task_id} amount=${reward.price}`] },
   ]);
-  return results[0]?.changes === 1 ? { ok: true, accountId: reward.account_id, amount: reward.price } : { ok: false, reason: "начисление уже проведено" };
+  return results[0]?.changes === 1 ? { ok: true, accountId: reward.account_id, amount: reward.price } : { ok: false, reason: "Начисление уже проведено" };
 }
 
 export async function pendingSubmissions(sql: Sql): Promise<Array<SubmissionRow & { title: string; price: number }>> {
