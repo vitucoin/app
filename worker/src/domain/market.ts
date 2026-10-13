@@ -40,6 +40,18 @@ export async function listMarketLots(sql: Sql) {
   return sql.all<MarketLot>("SELECT * FROM market_lots WHERE status='open' AND moderation_status='approved' ORDER BY id DESC LIMIT 100");
 }
 
+/** Снятие опубликованного лота модератором: нельзя снять лот с активными заказами. */
+export async function closeMarketLot(sql: Sql, input: {lotId: number; moderatorId: number; ts: number}): Promise<{ok: true} | {ok: false; reason: string}> {
+  const lot = (await sql.all<{id: number}>("SELECT id FROM market_lots WHERE id=? AND status='open' AND moderation_status='approved'", input.lotId))[0];
+  if (!lot) return {ok: false, reason: "Объявление не найдено или уже снято"};
+  const active = await sql.all<{id: number}>("SELECT id FROM market_orders WHERE lot_id=? AND status IN ('held','delivered','disputed')", input.lotId);
+  if (active.length) return {ok: false, reason: "Нельзя снять объявление: по нему идёт заказ"};
+  const r = await sql.run("UPDATE market_lots SET status='closed' WHERE id=? AND status='open'", input.lotId);
+  if (r.changes !== 1) return {ok: false, reason: "Объявление уже снято"};
+  await audit(sql, input.ts, input.moderatorId, "market_lot_close", input.lotId, null);
+  return {ok: true};
+}
+
 export async function applyToMarketLot(sql: Sql, input: {lotId: number; applicantId: number; ts: number}) {
   const lot = (await sql.all<MarketLot>("SELECT * FROM market_lots WHERE id=? AND status='open' AND moderation_status='approved'", input.lotId))[0];
   if (!lot) return {ok: false as const, reason: "Задание не найдено или уже закрыто"};
@@ -102,9 +114,10 @@ export async function rejectMarketApplication(sql: Sql, input: {applicationId: n
 }
 
 export async function deliverMarketOrder(sql: Sql, input: {orderId: number; sellerId: number; proofFileId: string | null; ts: number}) {
-  const order = (await sql.all<{seller_id: number; status: string}>("SELECT seller_id,status FROM market_orders WHERE id=?", input.orderId))[0];
+  const order = (await sql.all<{seller_id: number; status: string; proof_required: number}>("SELECT o.seller_id,o.status,l.proof_required FROM market_orders o JOIN market_lots l ON l.id=o.lot_id WHERE o.id=?", input.orderId))[0];
   if (!order) return {ok: false as const, reason: "Заказ не найден"};
   if (order.seller_id !== input.sellerId) return {ok: false as const, reason: "Отправить работу может только исполнитель"};
+  if (order.proof_required === 1 && input.proofFileId === null) return {ok: false as const, reason: "Для этого задания нужно фото или видео доказательства"};
   const r = await sql.run("UPDATE market_orders SET status='delivered',proof_file_id=?,delivered_at=?,updated_at=? WHERE id=? AND status='held'", input.proofFileId, input.ts, input.ts, input.orderId);
   if (r.changes !== 1) return {ok: false as const, reason: "Заказ уже отправлен, закрыт или оспорен"};
   await audit(sql, input.ts, input.sellerId, "market_order_deliver", input.orderId, input.proofFileId ? "proof_file_id attached" : "text delivery");

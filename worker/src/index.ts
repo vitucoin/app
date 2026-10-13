@@ -41,7 +41,7 @@ function userCommands(_testMode = false): BotCommandEntry[] {
     { command: "tasks", description: "Задания школы с наградой" },
     { command: "market", description: "Задания участников за виты" },
     { command: "market_new", description: "Предложить задание на рынок" },
-    { command: "myorders", description: "Мои заказы и заявки рынка" },
+    { command: "myorders", description: "Мои заказы, заявки и отклики" },
     { command: "search", description: "Найти участника по логину" },
     { command: "profile", description: "Профиль и репутация" },
     { command: "report", description: "Обращение к администрации" },
@@ -55,10 +55,10 @@ function userCommands(_testMode = false): BotCommandEntry[] {
 function adminCommands(testMode: boolean): BotCommandEntry[] {
   return [
     ...userCommands(testMode).filter((c) => c.command !== "help"),
-    { command: "admin", description: "Очереди: жалобы, заявки, рынок" },
-    { command: "queue", description: "Заявки на задания и начисления" },
+    { command: "admin", description: "Очереди: жалобы, отклики, рынок" },
+    { command: "queue", description: "Отклики на задания и начисления" },
     { command: "reports", description: "Жалобы по темам" },
-    { command: "task", description: "Создать задание, очередь заявок" },
+    { command: "task", description: "Создать школьное задание (/task new)" },
     { command: "help", description: "Все команды" },
   ];
 }
@@ -129,7 +129,7 @@ export default {
       }
 
       const bot = makeBot(env);
-      registerHandlers(bot, { sql, flags, settings, rand: secureRand(), testMode: env.TEST_MODE === "true", botToken: env.BOT_TOKEN, kv: env.KV });
+      registerHandlers(bot, { sql, flags, settings, rand: secureRand(), testMode: env.TEST_MODE === "true", botToken: env.BOT_TOKEN, db: env.DB });
       // webhookCallback в grammy зовёт bot.handleUpdate напрямую, минуя bot.catch:
       // ошибка отправки (чат заблокирован и т.п.) вылетела бы в 500, и Telegram
       // повторил бы апдейт. Апдейт уже учтён в ops, поэтому отвечаем 200.

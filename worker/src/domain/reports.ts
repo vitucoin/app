@@ -75,7 +75,7 @@ export async function closeReport(sql: Sql, reportId: number, byId: number, ts: 
 
 export async function listReports(sql: Sql, status: string | null, tag: string | null = null, page = 0, pageSize = 10): Promise<ReportRow[]> {
   const where = [status ? "status = ?" : "1=1", tag ? "tag = ?" : "1=1"].join(" AND ");
-  const params = [ ...(status ? [status] : []), ...(tag ? [tag] : []), Math.max(0, page) * pageSize, pageSize ];
+  const params = [ ...(status ? [status] : []), ...(tag ? [tag] : []), pageSize, Math.max(0, page) * pageSize ];
   return sql.all<ReportRow>(`SELECT * FROM reports WHERE ${where} ORDER BY id DESC LIMIT ? OFFSET ?`, ...params);
 }
 

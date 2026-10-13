@@ -10,7 +10,7 @@ export interface FlagStore {
 }
 
 export interface WizardState {
-  kind: "send" | "report" | "report_answer" | "task" | "task_apply" | "task_review" | "market_new" | "market_delivery" | "market_dispute" | "search" | "promo";
+  kind: "send" | "report" | "report_answer" | "task" | "task_apply" | "task_review" | "market_new" | "market_delivery" | "market_dispute" | "search" | "promo" | "lot_message";
   step: number;
   data: Record<string, string>;
 }
@@ -38,6 +38,40 @@ export function kvWizardStore(kv: KVNamespace): WizardStore {
       await kv.put(key(chatId), JSON.stringify(state), { expirationTtl: ttlSec });
     },
     async delete(chatId) { await kv.delete(key(chatId)); },
+  };
+}
+
+/**
+ * Мастер состояний в D1 вместо KV: KV в итоге-согласованный (кэш до 60 с),
+ * из-за чего кнопка, нажатая сразу после шага, читала устаревший step и мастер
+ * «терялся». D1 с сессией first-primary читает первичную реплику — запись видна
+ * в следующем же апдейте. Срок хранения — в колонке expires_at (unix-секунды).
+ */
+export function d1WizardStore(db: D1Database, now: () => number = () => Math.floor(Date.now() / 1000)): WizardStore {
+  const primary = () => db.withSession("first-primary");
+  return {
+    async get(chatId) {
+      const row = await primary().prepare("SELECT state, expires_at FROM wizard_states WHERE chat_id = ?").bind(chatId).first<{ state: string; expires_at: number }>();
+      if (!row) return null;
+      if (row.expires_at <= now()) {
+        await primary().prepare("DELETE FROM wizard_states WHERE chat_id = ?").bind(chatId).run();
+        return null;
+      }
+      try {
+        const state = JSON.parse(row.state) as WizardState;
+        if (!state || typeof state.kind !== "string" || !Number.isInteger(state.step) || !state.data || typeof state.data !== "object") return null;
+        return state;
+      } catch { return null; }
+    },
+    async put(chatId, state, ttlSec = 900) {
+      await primary()
+        .prepare("INSERT INTO wizard_states (chat_id, state, expires_at) VALUES (?, ?, ?) ON CONFLICT(chat_id) DO UPDATE SET state = excluded.state, expires_at = excluded.expires_at")
+        .bind(chatId, JSON.stringify(state), now() + ttlSec)
+        .run();
+    },
+    async delete(chatId) {
+      await primary().prepare("DELETE FROM wizard_states WHERE chat_id = ?").bind(chatId).run();
+    },
   };
 }
 
