@@ -2,7 +2,7 @@ import { Bot, InlineKeyboard, InputFile, type Context } from "grammy";
 import type { AccountRow, Sql } from "../types";
 import { DomainError } from "../types";
 import type { FlagStore, WizardState, WizardStore } from "../flags";
-import { MODULES, d1WizardStore, kvWizardStore, memWizardStore } from "../flags";
+import { MODULES, d1WizardStore, dualWizardStore, kvWizardStore, memWizardStore } from "../flags";
 import { allFlags, isModuleOn, setFlag } from "../flags";
 import type { Settings } from "../settings";
 import { nowSec } from "../time";
@@ -37,7 +37,10 @@ import { escHtml, helpText, historyLine, myReportsText, profileText, reportAccep
 import { createMarketLot, listMarketLots, applyToMarketLot, approveMarketApplication, rejectMarketApplication, deliverMarketOrder, confirmMarketOrder, disputeMarketOrder, rateOrder, addMarketMessage, moderateMarketLot, resolveMarketDispute, closeMarketLot } from "../domain/market";
 import { getProfile, rateSchool } from "../domain/profiles";
 import { searchByLogin } from "../domain/search";
-import QRCode from "qrcode";
+// qr-image генерирует PNG через zlib (без canvas) — работает в Workers с nodejs_compat.
+// qrcode.toBuffer/toDataURL в workerd недоступны (browser-сборка, нет canvas).
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+import qr from "qr-image";
 
 export interface Deps {
   sql: Sql;
@@ -114,7 +117,8 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
   const { sql, flags, settings } = deps;
   // Прод: состояния мастеров в D1 (сильная согласованность на чтение после записи).
   // Тесты и локальные прогоны — KV или in-memory store.
-  const wizards = deps.wizards ?? (deps.db ? d1WizardStore(deps.db) : deps.kv ? kvWizardStore(deps.kv) : memWizardStore());
+  // Мастера: D1 (сильная согласованность) + KV-страховка. В тестах без db/kv — mem.
+  const wizards = deps.wizards ?? (deps.db && deps.kv ? dualWizardStore(deps.db, deps.kv) : deps.db ? d1WizardStore(deps.db) : deps.kv ? kvWizardStore(deps.kv) : memWizardStore());
   const wizGet = (chatId: number) => wizards.get(chatId);
   const wizPut = (chatId: number, st: WizardState) => wizards.put(chatId, st, 900);
   const wizDrop = (chatId: number) => wizards.delete(chatId);
@@ -1008,7 +1012,8 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     // copyText копирует в буфер обмена на клиенте, без callback на сервер.
     const copyKb = new InlineKeyboard().copyText("Скопировать код", { text: row.code });
     if (kind === "qr") {
-      const png = await QRCode.toBuffer(link, { type: "png", width: 256, margin: 1 });
+      // imageSync возвращает Buffer (PNG) — валидно для sendPhoto в Workers.
+      const png = qr.imageSync(link, { type: "png", size: 6, margin: 1 });
       await ctx.replyWithPhoto(new InputFile(png, `qr-${row.code}.png`), {
         caption: `QR-код создан: ${row.code}\nСсылка: ${link}\nСумма: ${fmt(row.value)}, активаций: ${row.max_activations}, действует ${hours} ч.\nУчастник сканирует QR или переходит по ссылке и получает виты.`,
         reply_markup: copyKb,

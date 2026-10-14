@@ -110,9 +110,11 @@ describe("админские очереди в боте", () => {
 });
 
 describe("d1WizardStore", () => {
+  // d1WizardStore использует db.prepare напрямую (без withSession).
   function fakeD1() {
     const rows = new Map<number, { state: string; expires_at: number }>();
-    const session = {
+    return {
+      rows,
       prepare(q: string) {
         let params: unknown[] = [];
         return {
@@ -125,8 +127,7 @@ describe("d1WizardStore", () => {
           },
         };
       },
-    };
-    return { withSession: () => session, rows } as unknown as D1Database & { rows: Map<number, { state: string; expires_at: number }> };
+    } as unknown as D1Database & { rows: Map<number, { state: string; expires_at: number }> };
   }
 
   it("сохраняет и читает состояние, истёкшее — отдаёт null", async () => {

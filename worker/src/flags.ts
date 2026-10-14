@@ -42,19 +42,20 @@ export function kvWizardStore(kv: KVNamespace): WizardStore {
 }
 
 /**
- * Мастер состояний в D1 вместо KV: KV в итоге-согласованный (кэш до 60 с),
- * из-за чего кнопка, нажатая сразу после шага, читала устаревший step и мастер
- * «терялся». D1 с сессией first-primary читает первичную реплику — запись видна
- * в следующем же апдейте. Срок хранения — в колонке expires_at (unix-секунды).
+ * Мастер состояний в D1: KV в итоге-согласованный (кэш до 60 с, включая отрицательные
+ * ответы), из-за чего быстрый клик читал устаревший/пустой step и мастер «терялся».
+ * D1 даёт согласованность за миллисекунды. Используем обычный db.prepare (без
+ * withSession) — тот же путь, что d1Sql для register/createCode, который в проде
+ * работает; withSession("first-primary") запись в проде не сохранял.
+ * Срок хранения — в колонке expires_at (unix-секунды).
  */
 export function d1WizardStore(db: D1Database, now: () => number = () => Math.floor(Date.now() / 1000)): WizardStore {
-  const primary = () => db.withSession("first-primary");
   return {
     async get(chatId) {
-      const row = await primary().prepare("SELECT state, expires_at FROM wizard_states WHERE chat_id = ?").bind(chatId).first<{ state: string; expires_at: number }>();
+      const row = await db.prepare("SELECT state, expires_at FROM wizard_states WHERE chat_id = ?").bind(chatId).first<{ state: string; expires_at: number }>();
       if (!row) return null;
       if (row.expires_at <= now()) {
-        await primary().prepare("DELETE FROM wizard_states WHERE chat_id = ?").bind(chatId).run();
+        await db.prepare("DELETE FROM wizard_states WHERE chat_id = ?").bind(chatId).run();
         return null;
       }
       try {
@@ -64,13 +65,13 @@ export function d1WizardStore(db: D1Database, now: () => number = () => Math.flo
       } catch { return null; }
     },
     async put(chatId, state, ttlSec = 900) {
-      await primary()
+      await db
         .prepare("INSERT INTO wizard_states (chat_id, state, expires_at) VALUES (?, ?, ?) ON CONFLICT(chat_id) DO UPDATE SET state = excluded.state, expires_at = excluded.expires_at")
         .bind(chatId, JSON.stringify(state), now() + ttlSec)
         .run();
     },
     async delete(chatId) {
-      await primary().prepare("DELETE FROM wizard_states WHERE chat_id = ?").bind(chatId).run();
+      await db.prepare("DELETE FROM wizard_states WHERE chat_id = ?").bind(chatId).run();
     },
   };
 }
@@ -81,6 +82,32 @@ export function memWizardStore(): WizardStore {
     async get(chatId) { return values.get(chatId) ?? null; },
     async put(chatId, state) { values.set(chatId, structuredClone(state)); },
     async delete(chatId) { values.delete(chatId); },
+  };
+}
+
+/**
+ * Комбинированное хранилище мастеров: D1 как основной источник (сильная
+ * согласованность), KV как страховка. Запись идёт в оба (ошибка одного не роняет
+ * другое), чтение — сначала D1, при пустом результате — KV. Закрывает сценарий,
+ * когда D1-запись по какой-то причине не долетает, а KV (в проде работает — на нём
+ * флаги модулей) подхватывает состояние.
+ */
+export function dualWizardStore(db: D1Database, kv: KVNamespace, now: () => number = () => Math.floor(Date.now() / 1000)): WizardStore {
+  const d1 = d1WizardStore(db, now);
+  const kvs = kvWizardStore(kv);
+  return {
+    async get(chatId) {
+      const fromD1 = await d1.get(chatId);
+      if (fromD1) return fromD1;
+      return kvs.get(chatId);
+    },
+    async put(chatId, state, ttlSec = 900) {
+      // Оба хранилища независимо; ошибка одного не должна ронять мастера.
+      await Promise.allSettled([d1.put(chatId, state, ttlSec), kvs.put(chatId, state, ttlSec)]);
+    },
+    async delete(chatId) {
+      await Promise.allSettled([d1.delete(chatId), kvs.delete(chatId)]);
+    },
   };
 }
 
