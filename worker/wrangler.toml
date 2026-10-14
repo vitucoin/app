@@ -1,6 +1,9 @@
 name = "vitucoin-api"
 main = "src/index.ts"
 compatibility_date = "2026-09-01"
+# nodejs_compat нужен для qrcode.toBuffer (PNG использует zlib/Buffer, которых
+# нет в Workers по умолчанию). Без него /code new qr молча падал в workerd.
+compatibility_flags = ["nodejs_compat"]
 workers_dev = true
 
 [triggers]

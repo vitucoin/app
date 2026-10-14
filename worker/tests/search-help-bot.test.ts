@@ -51,6 +51,17 @@ describe("поиск профилей по логину", () => {
     expect(await searchByLogin(sql, "", 5)).toHaveLength(0);
   });
 
+  it("searchByLogin: запрос из одних спецсимволов LIKE не возвращает все логины", async () => {
+    const { sql, user } = await setup();
+    // % и _ — метасимволы LIKE; после их вырезания префикс пустой → LIKE '%'
+    // вернул бы ВСЕ логины. Должен быть пустой результат.
+    expect(await searchByLogin(sql, "%_%", 5)).toHaveLength(0);
+    expect(await searchByLogin(sql, "%%%", 5)).toHaveLength(0);
+    expect(await searchByLogin(sql, "_", 5)).toHaveLength(0);
+    // Реальный префикс по-прежнему работает.
+    expect(await searchByLogin(sql, user.login!.slice(0, 2), 5).then((r) => r.some((a) => a.id === user.id))).toBe(true);
+  });
+
   it("/search ЛОГИН показывает профиль с кнопками школьной оценки", async () => {
     const { bot, other, sent } = await setup();
     await bot.handleUpdate(cmd(1, 1, "/start"));

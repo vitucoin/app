@@ -12,9 +12,14 @@ export async function searchByLogin(sql: Sql, query: string, limit = 10): Promis
     q,
   );
   if (exact.length) return exact;
+  // Спецсимволы LIKE (% и _) вырезаются; логины — только латиница+цифры.
+  // Если после вырезания префикс пустой (запрос из одних спецсимволов) —
+  // LIKE '%' вернул бы ВСЕ логины, поэтому отдаём пустой список.
+  const prefix = q.replace(/[%_]/g, "");
+  if (!prefix) return [];
   return sql.all<AccountRow>(
     "SELECT * FROM accounts WHERE login LIKE ? AND deleted_at IS NULL AND kind = 'user' ORDER BY login LIMIT ?",
-    `${q.replace(/[%_]/g, "")}%`,
+    `${prefix}%`,
     limit,
   );
 }

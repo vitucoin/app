@@ -1155,6 +1155,8 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
 
   bot.callbackQuery(/^tw_proof:(none|optional|required)$/, async (ctx) => {
     const st = await wizGet(ctx.from.id);
+    // Сначала фиксируем шаг в хранилище, ПОТОМ шлём кнопки: иначе следующий клик
+    // может прочитать старый step и ответить «Сначала создайте задание».
     if (!st || st.kind !== "task" || st.step < 3) return ctx.answerCallbackQuery("Сначала создайте задание: /task new");
     st.data.proof = ctx.match[1]!;
     st.step = 4;
@@ -1165,7 +1167,10 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
 
   bot.callbackQuery(/^tw_slots:(-|\d+)$/, async (ctx) => {
     const st = await wizGet(ctx.from.id);
-    if (!st || st.kind !== "task" || st.step < 3) return ctx.answerCallbackQuery("Сначала создайте задание: /task new");
+    // Диагностика в отказе: если состояние потерялось, видно, что именно прочитано.
+    if (!st || st.kind !== "task" || st.step < 3) {
+      return ctx.answerCallbackQuery(`Мастер потерян (step=${st?.step ?? "нет"}, kind=${st?.kind ?? "нет"}). Начните заново: /task new`);
+    }
     // Кнопки подтверждения могут прийти позже мест (или наоборот): если подтверждение
     // ещё не выбрано — не роняем мастера, а просим выбрать его первым.
     if (!st.data.proof) {
