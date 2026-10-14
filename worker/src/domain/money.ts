@@ -137,7 +137,7 @@ export async function accrue(
 /** Только для изолированного тестового бота: не применяет экономические капы. */
 export async function testGrant(sql: Sql, input: Omit<AccrualInput, "kind" | "reason" | "ref">, ts: number): Promise<void> {
   if (!Number.isInteger(input.amount) || input.amount <= 0) throw new DomainError("Сумма должна быть целым положительным числом");
-  await sql.batch(accrueStmts({ ...input, kind: "bonus", reason: "тестовое начисление", ref: null }, ts));
+  await sql.batch(accrueStmts({ ...input, kind: "test_grant", reason: "тестовое начисление", ref: null }, ts));
 }
 
 /** Корректировка владельца: компенсирующая запись. Положительная сумма — начисление, отрицательная — списание. */

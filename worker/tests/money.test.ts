@@ -130,7 +130,29 @@ describe("корректировка владельца", () => {
     const acc = await register(sql, DEFAULT_SETTINGS, seededRand(17), { tgId: 2, nick: "T", tgUsername: "t" }, T0);
     await testGrant(sql, { toId: acc.id, amount: 1_000_000, actorId: acc.id, opId: "test-grant" }, T0);
     expect(await balanceOf(sql, acc.id)).toBe(1_000_000);
-    expect((await sql.all<{ kind: string; reason: string }>("SELECT kind, reason FROM ledger WHERE op_id = ?", "test-grant"))[0]).toEqual({ kind: "bonus", reason: "тестовое начисление" });
+    expect((await sql.all<{ kind: string; reason: string }>("SELECT kind, reason FROM ledger WHERE op_id = ?", "test-grant"))[0]).toEqual({ kind: "test_grant", reason: "тестовое начисление" });
+  });
+
+  it("тестовая эмиссия не блокирует сезонный кап", async () => {
+    const sql = makeSql();
+    await ensureSystemAccounts(sql, T0);
+    const acc = await register(sql, DEFAULT_SETTINGS, seededRand(23), { tgId: 3, nick: "S", tgUsername: "s" }, T0);
+    // сезонный кап маленький; тестовое начисление на порядок больше —
+    // оно пишется kind='test_grant' и в сезонный счётчик не попадает
+    // месячный/суточный капы выше тестовой эмиссии: счётчики accrual_counters
+    // testGrant тоже пополняет, проверяем именно сезонный кап
+    const tightCaps = { ...caps, capSeason: 1000, capMonth: 2_000_000, capDay: 2_000_000 };
+    await testGrant(sql, { toId: acc.id, amount: 1_000_000, actorId: acc.id, opId: "tg-big" }, T0);
+
+    const r = await accrue(sql, tightCaps, { toId: acc.id, amount: 10, kind: "accrual", reason: "код", ref: null, actorId: null, opId: "op-after-grant" }, T0);
+    expect(r).toEqual({ ok: true });
+
+    // обычное начисление сверх сезонного капа по-прежнему отклоняется
+    const over = await accrue(sql, tightCaps, { toId: acc.id, amount: 1000, kind: "accrual", reason: "x", ref: null, actorId: null, opId: "op-over-season" }, T0);
+    expect(over).toEqual({ ok: false, reason: "Исчерпан сезонный лимит эмиссии" });
+
+    // сверка целостности учитывает test_grant как реальное движение баланса
+    expect(await integrityCheck(sql)).toEqual([]);
   });
 
   it("положительная и отрицательная, с записью в аудит", async () => {
