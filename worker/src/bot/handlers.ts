@@ -1,4 +1,4 @@
-import { Bot, InlineKeyboard, type Context } from "grammy";
+import { Bot, InlineKeyboard, InputFile, type Context } from "grammy";
 import type { AccountRow, Sql } from "../types";
 import { DomainError } from "../types";
 import type { FlagStore, WizardState, WizardStore } from "../flags";
@@ -22,6 +22,7 @@ import {
   findByTgId,
   register,
   ensureConfiguredOwner,
+  setNick,
   setRole,
   systemAccountId,
 } from "../domain/accounts";
@@ -36,6 +37,7 @@ import { escHtml, helpText, historyLine, myReportsText, profileText, reportAccep
 import { createMarketLot, listMarketLots, applyToMarketLot, approveMarketApplication, rejectMarketApplication, deliverMarketOrder, confirmMarketOrder, disputeMarketOrder, rateOrder, addMarketMessage, moderateMarketLot, resolveMarketDispute, closeMarketLot } from "../domain/market";
 import { getProfile, rateSchool } from "../domain/profiles";
 import { searchByLogin } from "../domain/search";
+import QRCode from "qrcode";
 
 export interface Deps {
   sql: Sql;
@@ -152,13 +154,17 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
         : `\n\nКод не сработал: ${r.reason}`;
     }
     // Приветствие объясняет новичку, зачем этот бот; логин и баланс считаются после активации кода.
-    await ctx.reply(`${startText(String(acc.login ?? ""), await balanceOf(sql, acc.id))}${codeLine}`, { parse_mode: "HTML" });
+    const kb = acc.login ? new InlineKeyboard().copyText("Скопировать логин", { text: acc.login }) : undefined;
+    await ctx.reply(`${startText(String(acc.login ?? ""), await balanceOf(sql, acc.id))}${codeLine}`, { parse_mode: "HTML", reply_markup: kb });
   });
 
   bot.command("me", async (ctx) => {
     const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
     if (!acc) return ctx.reply("Сначала отправьте /start, чтобы зарегистрироваться.");
     const balance = await balanceOf(sql, acc.id);
+    const kb = new InlineKeyboard();
+    if (acc.login) kb.copyText("Скопировать логин", { text: acc.login });
+    kb.text("Изменить имя", "me_name");
     await ctx.reply(
       [
         `Логин: ${acc.login ?? "—"}`,
@@ -166,9 +172,18 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
         `Роль: ${roleLabel(acc.role)}${acc.is_duty ? " (дежурный)" : ""}`,
         `Баланс: ${fmt(balance)}`,
         "",
-        "Логин — ваш адрес для переводов: назовите его отправителю.",
+        "Логин — ваш адрес для переводов: назовите его отправителю. Логин изменить нельзя, имя — можно.",
       ].join("\n"),
+      { reply_markup: kb },
     );
+  });
+
+  bot.callbackQuery(/^me_name$/, async (ctx) => {
+    const acc = await findByTgId(sql, ctx.from.id);
+    if (!acc) return ctx.answerCallbackQuery("Сначала /start");
+    await wizPut(ctx.from.id, { kind: "me_name", step: 0, data: {} });
+    await ctx.answerCallbackQuery();
+    await ctx.reply("Напишите новое имя одним сообщением (до 64 символов). Логин останется прежним.");
   });
 
   bot.command("history", async (ctx) => {
@@ -967,6 +982,9 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     await ctx.reply(`Тестово начислено ${fmt(amount)}. Баланс: ${fmt(await balanceOf(sql, acc!.id))}`);
   });
 
+  /** Имя бота для deep-link: берётся из botInfo (тестовый бот — своя ссылка, не хардкод). */
+  const botUsername = bot.botInfo?.username ?? "ViTuCoin_bot";
+
   bot.command("code", async (ctx) => {
     const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
     if (!acc) return;
@@ -982,11 +1000,24 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     const hours = Number(parts[4]);
     const label = parts.slice(5).join(" ") || null;
     if ((kind !== "qr" && kind !== "promo") || !Number.isInteger(value) || value <= 0 || !Number.isInteger(maxAct) || maxAct <= 0 || !Number.isFinite(hours) || hours <= 0) {
-      return ctx.reply("Формат: /code new qr|promo СУММА АКТИВАЦИЙ ЧАСЫ ПОДПИСЬ.\nqr — код в виде ссылки/QR, promo — код, который вводят командой /promo.");
+      return ctx.reply("Формат: /code new qr|promo СУММА АКТИВАЦИЙ ЧАСЫ ПОДПИСЬ.\nqr — картинка QR со ссылкой на бота, promo — код, который вводят командой /promo.");
     }
     const row = await createCode(sql, deps.rand, { kind, value, maxActivations: maxAct, hours, label, createdBy: acc.id }, nowSec());
-    const link = kind === "qr" ? `https://t.me/ViTuCoin_bot?start=${row.code}` : row.code;
-    await ctx.reply(`Код создан: ${row.code}\nСсылка: ${link}\nСумма: ${fmt(row.value)}, активаций: ${row.max_activations}, действует ${hours} ч.`);
+    const link = `https://t.me/${botUsername}?start=${row.code}`;
+    // copyText копирует в буфер обмена на клиенте, без callback на сервер.
+    const copyKb = new InlineKeyboard().copyText("Скопировать код", { text: row.code });
+    if (kind === "qr") {
+      const png = await QRCode.toBuffer(link, { type: "png", width: 256, margin: 1 });
+      await ctx.replyWithPhoto(new InputFile(png, `qr-${row.code}.png`), {
+        caption: `QR-код создан: ${row.code}\nСсылка: ${link}\nСумма: ${fmt(row.value)}, активаций: ${row.max_activations}, действует ${hours} ч.\nУчастник сканирует QR или переходит по ссылке и получает виты.`,
+        reply_markup: copyKb,
+      });
+    } else {
+      await ctx.reply(
+        `Промокод создан: ${row.code}\nСумма: ${fmt(row.value)}, активаций: ${row.max_activations}, действует ${hours} ч.\nУчастник вводит: /promo ${row.code}`,
+        { reply_markup: copyKb },
+      );
+    }
   });
 
   bot.command("codes", async (ctx) => {
@@ -1206,6 +1237,15 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     }
     if (!("text" in ctx.message) || typeof ctx.message.text !== "string") return next();
     const text = ctx.message.text.trim();
+
+    if (st.kind === "me_name") {
+      const acc = await findByTgId(sql, from.id);
+      if (!acc) return;
+      await wizDrop(from.id);
+      const result = await setNick(sql, { accountId: acc.id, nick: text, actorId: acc.id, ts: nowSec() });
+      if (!result.ok) return ctx.reply(result.reason);
+      return ctx.reply(`Имя изменено на «${text}». Логин ${acc.login ?? "—"} остался прежним.`);
+    }
 
     if (st.kind === "send") {
       if (st.step === 0) {

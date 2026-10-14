@@ -11,7 +11,7 @@ import type { Sql, SqlResult, Stmt } from "../src/types";
 export function makeSql(): Sql {
   const db = new DatabaseSync(":memory:");
   const migrationDir = fileURLToPath(new URL("../migrations/", import.meta.url).toString());
-  for (const file of ["0001_init.sql", "0002_task_reward_queue.sql", "0003_market_profiles.sql"]) {
+  for (const file of ["0001_init.sql", "0002_task_reward_queue.sql", "0003_market_profiles.sql", "0005_test_grant_kind.sql"]) {
     db.exec(readFileSync(`${migrationDir}${file}`, "utf8"));
   }
 

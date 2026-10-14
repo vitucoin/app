@@ -90,6 +90,25 @@ export async function balanceOf(sql: Sql, accountId: number): Promise<number> {
   return rows[0]?.balance ?? 0;
 }
 
+/** Смена имени участника. Логин не меняется: это отдельная неизменяемая идентичность. */
+export async function setNick(
+  sql: Sql,
+  input: { accountId: number; nick: string; actorId: number; ts: number },
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const nick = input.nick.trim();
+  if (!nick) return { ok: false, reason: "Имя не может быть пустым" };
+  if (nick.length > 64) return { ok: false, reason: "Имя слишком длинное (максимум 64 символа)" };
+  const rows = await sql.all<{ id: number; deleted_at: number | null }>(
+    "SELECT id, deleted_at FROM accounts WHERE id = ?",
+    input.accountId,
+  );
+  if (!rows.length || rows[0]!.deleted_at !== null) return { ok: false, reason: "Участник не найден" };
+  const r = await sql.run("UPDATE accounts SET nick = ? WHERE id = ?", nick, input.accountId);
+  if (r.changes !== 1) return { ok: false, reason: "Не удалось изменить имя" };
+  await audit(sql, input.ts, input.actorId, "nick_change", input.accountId, nick);
+  return { ok: true };
+}
+
 export async function setRole(sql: Sql, actorId: number, accountId: number, role: string, isDuty: number, ts: number): Promise<void> {
   await sql.run("UPDATE accounts SET role = ?, is_duty = ? WHERE id = ?", role, isDuty, accountId);
   await audit(sql, ts, actorId, role === "user" ? "role_revoke" : "role_grant", accountId, `role=${role} duty=${isDuty}`);
