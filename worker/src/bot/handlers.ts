@@ -982,13 +982,14 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     await ctx.reply(`Тестово начислено ${fmt(amount)}. Баланс: ${fmt(await balanceOf(sql, acc!.id))}`);
   });
 
-  /** Имя бота для deep-link: берётся из botInfo (тестовый бот — своя ссылка, не хардкод). */
-  const botUsername = bot.botInfo?.username ?? "ViTuCoin_bot";
-
   bot.command("code", async (ctx) => {
     const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
     if (!acc) return;
     try { assertModerator(acc); } catch (e) { return ctx.reply((e as Error).message); }
+    // Имя бота для deep-link: botInfo доступен после init(), который webhook-обработка
+    // вызывает до хендлера. Защита на случай вызова до init (тесты без botInfo).
+    let botUsername = "ViTuCoin_bot";
+    try { botUsername = bot.botInfo?.username ?? botUsername; } catch { /* botInfo ещё не готов */ }
     const parts = (ctx.match?.toString() ?? "").trim().split(/\s+/);
     if (parts[0] !== "new") {
       const rows = await listCodes(sql, acc.id);
