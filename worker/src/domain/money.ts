@@ -69,8 +69,13 @@ export async function accrueChecks(
   const mKey = monthKey(ts);
   const dKey = dayKey(ts);
 
+  // Сезонный кап считает реальную эмиссию (accrual + bonus от QR-кодов).
+  // Тестовые начисления исключаются: новые пишутся kind='test_grant' (не в списке),
+  // старые (до миграции 0005) — kind='bonus' с reason='тестовое начисление'.
+  // Журнал неизменяем, поэтому переклассификация невозможна — фильтруем по reason.
   const season = await sql.all<{ total: number }>(
-    `SELECT COALESCE(SUM(amount),0) AS total FROM ledger WHERE kind IN ('accrual','bonus')`,
+    `SELECT COALESCE(SUM(amount),0) AS total FROM ledger
+     WHERE kind IN ('accrual','bonus') AND (reason IS NULL OR reason != 'тестовое начисление')`,
   );
   if ((season[0]?.total ?? 0) + amount > opts.capSeason) return { ok: false, reason: "Исчерпан сезонный лимит эмиссии" };
 

@@ -155,6 +155,33 @@ describe("корректировка владельца", () => {
     expect(await integrityCheck(sql)).toEqual([]);
   });
 
+  it("старые тестовые bonus (reason='тестовое начисление') не блокируют сезонный кап", async () => {
+    // До миграции 0005 /testgrant писал kind='bonus' с reason='тестовое начисление'.
+    // Эти записи уже в проде; журнал неизменяем, поэтому кап фильтрует их по reason.
+    const sql = makeSql();
+    await ensureSystemAccounts(sql, T0);
+    const acc = await register(sql, DEFAULT_SETTINGS, seededRand(24), { tgId: 4, nick: "L", tgUsername: "l" }, T0);
+    // Эмулируем старую тестовую запись: kind='bonus', reason='тестовое начисление'.
+    await sql.run(
+      "INSERT INTO ledger (ts, kind, from_id, to_id, amount, reason, ref, actor_id, op_id) VALUES (?, 'bonus', NULL, ?, ?, 'тестовое начисление', NULL, ?, ?)",
+      T0, acc.id, 1_000_000, acc.id, "legacy-test-grant",
+    );
+    await sql.run("UPDATE balances SET balance = balance + 1000000 WHERE account_id = ?", acc.id);
+
+    const tightCaps = { ...caps, capSeason: 1000, capMonth: 2_000_000, capDay: 2_000_000 };
+    // Реальное начисление проходит, несмотря на миллион тестовых bonus в журнале.
+    const r = await accrue(sql, tightCaps, { toId: acc.id, amount: 10, kind: "accrual", reason: "код", ref: null, actorId: null, opId: "op-legacy" }, T0);
+    expect(r).toEqual({ ok: true });
+
+    // Реальный bonus (QR-код, reason='код ...') по-прежнему считается в капе.
+    await sql.run(
+      "INSERT INTO ledger (ts, kind, from_id, to_id, amount, reason, ref, actor_id, op_id) VALUES (?, 'bonus', NULL, ?, ?, 'код ABC12345', NULL, ?, ?)",
+      T0, acc.id, 900, acc.id, "real-qr-bonus",
+    );
+    const over = await accrue(sql, tightCaps, { toId: acc.id, amount: 200, kind: "accrual", reason: "x", ref: null, actorId: null, opId: "op-over" }, T0);
+    expect(over).toEqual({ ok: false, reason: "Исчерпан сезонный лимит эмиссии" });
+  });
+
   it("положительная и отрицательная, с записью в аудит", async () => {
     const { sql, a } = await setup();
     const owner = await register(sql, DEFAULT_SETTINGS, seededRand(7), { tgId: 9, nick: "O", tgUsername: "o" }, T0);
