@@ -1,6 +1,6 @@
 import type { Sql } from "../types";
 import { DomainError } from "../types";
-import { audit } from "../audit";
+import { audit, auditRich } from "../audit";
 
 export interface MarketLot {
   id: number;
@@ -32,7 +32,7 @@ export async function moderateMarketLot(sql: Sql, input: {lotId: number; moderat
   if (!input.approve && !input.reason?.trim()) throw new DomainError("При отклонении нужна причина");
   const r = await sql.run("UPDATE market_lots SET moderation_status=?,moderation_reason=?,moderated_by=?,moderated_at=?,status=? WHERE id=? AND moderation_status='pending'", input.approve ? "approved" : "rejected", input.reason, input.moderatorId, input.ts, input.approve ? "open" : "closed", input.lotId);
   if (r.changes !== 1) return {ok: false as const, reason: "Объявление уже рассмотрено или не найдено"};
-  await audit(sql, input.ts, input.moderatorId, "market_lot_moderation", input.lotId, input.approve ? "approved" : input.reason);
+  await auditRich(sql, input.ts, input.moderatorId, "market_lot_moderation", input.lotId, input.approve ? "approved" : input.reason, { approve: input.approve, reason: input.reason });
   return {ok: true as const};
 }
 
@@ -98,7 +98,7 @@ export async function approveMarketApplication(sql: Sql, input: {applicationId: 
   if (rs[0]?.changes !== 1) return {ok: false as const, reason: "Заявка уже рассмотрена"};
   const orderId = (await sql.all<{id: number}>("SELECT id FROM market_orders WHERE lot_id=? AND buyer_id=? AND seller_id=? ORDER BY id DESC LIMIT 1", app.lot_id, app.author_id, app.applicant_id))[0]?.id;
   if (!orderId) throw new DomainError("Заказ удержания не найден");
-  await audit(sql, input.ts, app.author_id, "market_order_hold", orderId, `amount=${app.price} fee=${fee}`);
+  await auditRich(sql, input.ts, app.author_id, "market_order_hold", orderId, `amount=${app.price} fee=${fee}`, { application_id: input.applicationId, amount: app.price, fee, buyer_id: app.author_id, seller_id: app.applicant_id });
   return {ok: true as const, orderId, fee};
 }
 
@@ -109,7 +109,7 @@ export async function rejectMarketApplication(sql: Sql, input: {applicationId: n
   if (row.status !== "pending") return {ok: false as const, reason: "Заявка уже рассмотрена"};
   const r = await sql.run("UPDATE market_applications SET status='rejected',reject_reason=?,reviewed_by=?,reviewed_at=? WHERE id=? AND status='pending'", input.reason.trim(), input.authorId, input.ts, input.applicationId);
   if (r.changes !== 1) return {ok: false as const, reason: "Заявка уже рассмотрена"};
-  await audit(sql, input.ts, input.authorId, "market_application_reject", input.applicationId, input.reason.trim());
+  await auditRich(sql, input.ts, input.authorId, "market_application_reject", input.applicationId, input.reason.trim(), { application_id: input.applicationId, reason: input.reason.trim() });
   return {ok: true as const};
 }
 
@@ -145,7 +145,7 @@ export async function confirmMarketOrder(sql: Sql, input: {orderId: number; buye
     {sql: "INSERT INTO ledger(ts,kind,from_id,to_id,amount,reason,ref,actor_id,op_id) VALUES(?,'treasury_out',?,?,?,'выплата по заказу рынка',?,?,?)", params: [input.ts, treasury, order.seller_id, payout, `market:order:${input.orderId}`, input.buyerId, `market:payout:${input.orderId}`]},
   ]);
   if (rs[0]?.changes !== 1) return {ok: false as const, reason: "Заказ уже обработан"};
-  await audit(sql, input.ts, input.buyerId, "market_order_release", input.orderId, `payout=${payout} fee=${order.fee}`);
+  await auditRich(sql, input.ts, input.buyerId, "market_order_release", input.orderId, `payout=${payout} fee=${order.fee}`, { order_id: input.orderId, payout, fee: order.fee, seller_id: order.seller_id });
   return {ok: true as const, amount: payout};
 }
 
@@ -181,7 +181,7 @@ export async function resolveMarketDispute(sql: Sql, input: {orderId: number; mo
     {sql: "INSERT INTO ledger(ts,kind,from_id,to_id,amount,reason,ref,actor_id,op_id) VALUES(?,?,?,?,?,'разрешение спора рынка',?,?,?)", params: [input.ts, ledgerKind, treasury, winnerId, payout, `market:dispute:${input.orderId}`, input.moderatorId, `market:dispute:${input.orderId}`]},
   ]);
   if (rs[0]?.changes !== 1) return {ok: false as const, reason: "Спор уже решён"};
-  await audit(sql, input.ts, input.moderatorId, "market_dispute_resolve", input.orderId, `winner=${input.winner} amount=${payout}`);
+  await auditRich(sql, input.ts, input.moderatorId, "market_dispute_resolve", input.orderId, `winner=${input.winner} amount=${payout}`, { order_id: input.orderId, winner: input.winner, payout, status });
   return {ok: true as const, amount: payout, status};
 }
 

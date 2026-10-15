@@ -2,7 +2,7 @@ import type { Sql } from "../types";
 import { DomainError } from "../types";
 import { accrueChecks, accrueStmts } from "./money";
 import type { AccrualOpts } from "./money";
-import { audit } from "../audit";
+import { audit, auditRich } from "../audit";
 
 export interface TaskRow {
   id: number;
@@ -161,7 +161,7 @@ export async function reviewSubmission(
       input.rejectReason,
       input.submissionId,
     );
-    await audit(sql, ts, input.reviewerId, "review", input.submissionId, `rejected: ${input.rejectReason}`);
+    await auditRich(sql, ts, input.reviewerId, "review", input.submissionId, `rejected: ${input.rejectReason}`, { submission_id: input.submissionId, task_id: sub.task_id, approve: false, reason: input.rejectReason });
     return { ok: true };
   }
 
@@ -179,7 +179,7 @@ export async function reviewSubmission(
       params: [sub.task_id],
     },
     { sql: "INSERT INTO task_reward_queue (submission_id, status, created_at) VALUES (?, 'pending', ?)", params: [input.submissionId, ts] },
-    { sql: "INSERT INTO audit_log (ts, actor_id, action, target_id, detail) VALUES (?, ?, 'review', ?, ?)", params: [ts, input.reviewerId, input.submissionId, `approved task=${task.id} price=${task.price}; reward queued`] },
+    { sql: "INSERT INTO audit_log (ts, actor_id, action, target_id, detail, detail_json) VALUES (?, ?, 'review', ?, ?, ?)", params: [ts, input.reviewerId, input.submissionId, `approved task=${task.id} price=${task.price}; reward queued`, JSON.stringify({ submission_id: input.submissionId, task_id: task.id, price: task.price, approve: true })] },
   ]);
   if (results[0]?.changes !== 1 || results[1]?.changes !== 1) return { ok: false, reason: "Отклик уже разобран или места закончились" };
   return { ok: true };
@@ -225,7 +225,7 @@ export async function grantApprovedTaskReward(
   const results = await sql.batch([
     { sql: "UPDATE task_reward_queue SET status = 'granted', granted_at = ?, granted_by = ? WHERE submission_id = ? AND status = 'pending'", params: [ts, input.ownerId, input.submissionId] },
     ...accrueStmts({ toId: reward.account_id, amount: reward.price, kind: "accrual", reason: `задание «${reward.title}»`, ref: `task:${reward.task_id}:submission:${input.submissionId}`, actorId: input.ownerId, opId: input.opId }, ts),
-    { sql: "INSERT INTO audit_log (ts, actor_id, action, target_id, detail) VALUES (?, ?, 'task_reward_grant', ?, ?)", params: [ts, input.ownerId, reward.account_id, `submission=${input.submissionId} task=${reward.task_id} amount=${reward.price}`] },
+    { sql: "INSERT INTO audit_log (ts, actor_id, action, target_id, detail, detail_json) VALUES (?, ?, 'task_reward_grant', ?, ?, ?)", params: [ts, input.ownerId, reward.account_id, `submission=${input.submissionId} task=${reward.task_id} amount=${reward.price}`, JSON.stringify({ submission_id: input.submissionId, task_id: reward.task_id, amount: reward.price, account_id: reward.account_id })] },
   ]);
   return results[0]?.changes === 1 ? { ok: true, accountId: reward.account_id, amount: reward.price } : { ok: false, reason: "Начисление уже проведено" };
 }

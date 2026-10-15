@@ -1,7 +1,7 @@
-import type { CreditNotifier, Sql } from "../types";
+import type { CreditNotifier, Sql, Stmt } from "../types";
 import { DomainError } from "../types";
 import { generateCode } from "../logins";
-import { audit } from "../audit";
+import { auditRich } from "../audit";
 import { accrueChecks, accrueStmts, type AccrualOpts } from "./money";
 
 export interface CodeRow {
@@ -46,7 +46,7 @@ export async function createCode(sql: Sql, rand: () => number, input: CreateCode
     );
     if (r.changes === 1) {
       const rows = await sql.all<CodeRow>("SELECT * FROM codes WHERE code = ? LIMIT 1", code);
-      await audit(sql, ts, input.createdBy, "code_create", rows[0]!.id, `${input.kind} ${code} value=${input.value} max=${input.maxActivations} h=${input.hours}`);
+      await auditRich(sql, ts, input.createdBy, "code_create", rows[0]!.id, `${input.kind} ${code} value=${input.value} max=${input.maxActivations} h=${input.hours}`, { kind: input.kind, code, value: input.value, max_activations: input.maxActivations, hours: input.hours, label: input.label });
       return rows[0]!;
     }
   }
@@ -161,4 +161,36 @@ export async function listCodes(sql: Sql, createdBy: number | null): Promise<Cod
 
 export async function codeActivations(sql: Sql, codeId: number): Promise<Array<{ account_id: number; amount: number; is_new_user: number; ts: number }>> {
   return sql.all("SELECT account_id, amount, is_new_user, ts FROM code_activations WHERE code_id = ? ORDER BY ts DESC LIMIT 200", codeId);
+}
+
+/**
+ * Удаление кода: деактивация плюс сжигание НЕиспользованных активаций
+ * компенсирующей записью журнала. Журнал неизменяем, поэтому уже выданные
+ * виты не трогаем — сгорает только то, что ещё никто не активировал.
+ */
+export async function deleteCode(
+  sql: Sql,
+  input: { codeId: number; actorId: number },
+  ts: number,
+): Promise<{ ok: true; burned: number } | { ok: false; reason: string }> {
+  const rows = await sql.all<CodeRow>("SELECT * FROM codes WHERE id = ? LIMIT 1", input.codeId);
+  const row = rows[0];
+  if (!row) return { ok: false, reason: "Код не найден" };
+  if (!row.active) return { ok: false, reason: "Код уже удалён" };
+  const unused = Math.max(0, row.max_activations - row.used_count);
+  const burned = unused * row.value;
+  const stmts: Stmt[] = [
+    { sql: "UPDATE codes SET active = 0 WHERE id = ? AND active = 1", params: [input.codeId] },
+  ];
+  if (burned > 0) {
+    stmts.push({
+      sql: `INSERT INTO ledger (ts, kind, from_id, to_id, amount, reason, ref, actor_id, op_id)
+            VALUES (?, 'burn', NULL, NULL, ?, ?, ?, ?, ?)`,
+      params: [ts, burned, `сгорание неиспользованных активаций кода ${row.code}`, `code:${row.id}`, input.actorId, `code-delete:${row.id}:${input.actorId}:${ts}`],
+    });
+  }
+  const results = await sql.batch(stmts);
+  if (results[0]?.changes !== 1) return { ok: false, reason: "Код уже удалён" };
+  await auditRich(sql, ts, input.actorId, "code_delete", row.id, `code=${row.code} unused_burned=${burned}`, { code: row.code, kind: row.kind, used_count: row.used_count, max_activations: row.max_activations, burned });
+  return { ok: true, burned };
 }

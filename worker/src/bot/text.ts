@@ -1,4 +1,5 @@
 import { fmtAmount } from "../format";
+import { fmtTs } from "../time";
 import type { ReportRow } from "../domain/reports";
 
 /**
@@ -85,7 +86,7 @@ export function helpText(role: string, testMode = false): string {
     "/start — регистрация и приветствие",
     "/me — логин, роль и баланс",
     "/send — перевести виты (или /send ЛОГИН СУММА)",
-    "/history — последние операции",
+    "/history — история операций по страницам (6 на страницу, листается кнопками)",
     "/promo — активировать код (или /promo КОД)",
     "/tasks — список заданий школы: выполнил — получил награду",
     "/market — задания участников за виты: здесь школьники заказывают работы друг у друга",
@@ -111,6 +112,7 @@ export function helpText(role: string, testMode = false): string {
   if (role === "owner") {
     lines.push(
       "/code — создать QR или промокод",
+      "/code del КОД — удалить код (неиспользованные активации сгорают)",
       "/codes — список всех кодов",
       "/grant — начислить виты участнику",
       "/correct — корректировка баланса",
@@ -171,7 +173,8 @@ function fmtPluralRatings(n: number): string {
   return `${n} оценок`;
 }
 
-/** Строка истории операций: знак, сумма, тип, причина, номер. */
-export function historyLine(r: { id: number; direction: "in" | "out"; amount: number; kind: string; reason: string | null }): string {
-  return `${r.direction === "in" ? "+" : "−"}${fmtAmount(r.amount)} · ${kindLabel(r.kind)}${r.reason ? ` · ${r.reason}` : ""} · #${r.id}`;
+/** Строка истории операций: время, знак, сумма, тип, причина, номер. */
+export function historyLine(r: { id: number; direction: "in" | "out"; amount: number; kind: string; reason: string | null; ts?: number }): string {
+  const when = r.ts != null ? `${fmtTs(r.ts)} · ` : "";
+  return `${when}${r.direction === "in" ? "+" : "−"}${fmtAmount(r.amount)} · ${kindLabel(r.kind)}${r.reason ? ` · ${r.reason}` : ""} · #${r.id}`;
 }

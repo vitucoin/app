@@ -9,7 +9,7 @@ import { verifyInitData } from "../auth/initdata";
 import { assertActive, assertModerator, assertOwner, canRepair } from "../domain/roles";
 import { balanceOf, ensureConfiguredOwner, findByLogin, findByTgId } from "../domain/accounts";
 import { accrue, correct, history, integrityCheck, transfer } from "../domain/money";
-import { activateCode, codeActivations, createCode, listCodes } from "../domain/codes";
+import { activateCode, codeActivations, createCode, deleteCode, listCodes } from "../domain/codes";
 import { createTask, listOpenTasks, pendingSubmissions, pendingTaskRewards, reviewSubmission, submitTask, grantApprovedTaskReward } from "../domain/tasks";
 import { answerReport, createReport, listReports, reportsOf } from "../domain/reports";
 import { getProfile, rateSchool } from "../domain/profiles";
@@ -269,6 +269,12 @@ export function buildApi(deps: ApiDeps): Hono {
   }));
 
   app.get("/api/admin/codes/:id/activations", withAdmin(async ({ sql }, body, params) => ({ items: await codeActivations(sql, Number(params.id)) })));
+
+  app.delete("/api/admin/codes/:id", withAdmin(async ({ sql, acc, ts }, body, params) => {
+    const r = await deleteCode(sql, { codeId: Number(params.id), actorId: acc.id }, ts);
+    if (!r.ok) throw new DomainError(r.reason);
+    return { ok: true, burned: r.burned };
+  }));
 
   app.post("/api/admin/flags", withAdmin(async (ctx, body) => {
     const name = String(body.module ?? "");
