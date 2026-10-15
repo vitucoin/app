@@ -103,17 +103,20 @@ describe("капы начисления", () => {
   it("суточный кап: начисления нет", async () => {
     const { sql, a } = await setup();
     const r = await accrue(sql, { ...caps, capDay: 50 }, { toId: a.id, amount: 60, kind: "accrual", reason: "x", ref: null, actorId: null, opId: "op1" }, T0);
-    expect(r).toEqual({ ok: false, reason: "Исчерпан суточный лимит начисления" });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.reason).toContain("Исчерпан суточный лимит начисления");
     expect(await balanceOf(sql, a.id)).toBe(0);
   });
 
   it("месячный кап: начисления нет", async () => {
     const { sql, a } = await setup();
-    // суточный кап задран, чтобы сработал именно месячный
-    const monthOnly = { ...caps, capDay: 100000 };
+    // суточный кап задран, чтобы сработал именно месячный; месячный задан явно,
+    // чтобы тест не зависел от дефолта настроек
+    const monthOnly = { ...caps, capDay: 100000, capMonth: 1000 };
     await accrue(sql, monthOnly, { toId: a.id, amount: 900, kind: "accrual", reason: "x", ref: null, actorId: null, opId: "op1" }, T0);
     const r = await accrue(sql, monthOnly, { toId: a.id, amount: 200, kind: "accrual", reason: "y", ref: null, actorId: null, opId: "op2" }, T0);
-    expect(r).toEqual({ ok: false, reason: "Исчерпан месячный лимит начисления" });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.reason).toContain("Исчерпан месячный лимит начисления");
   });
 
   it("сезонный кап на систему", async () => {
@@ -149,7 +152,8 @@ describe("корректировка владельца", () => {
 
     // обычное начисление сверх сезонного капа по-прежнему отклоняется
     const over = await accrue(sql, tightCaps, { toId: acc.id, amount: 1000, kind: "accrual", reason: "x", ref: null, actorId: null, opId: "op-over-season" }, T0);
-    expect(over).toEqual({ ok: false, reason: "Исчерпан сезонный лимит эмиссии" });
+    expect(over.ok).toBe(false);
+    if (!over.ok) expect(over.reason).toContain("Исчерпан сезонный лимит эмиссии");
 
     // сверка целостности учитывает test_grant как реальное движение баланса
     expect(await integrityCheck(sql)).toEqual([]);
@@ -179,7 +183,8 @@ describe("корректировка владельца", () => {
       T0, acc.id, 900, acc.id, "real-qr-bonus",
     );
     const over = await accrue(sql, tightCaps, { toId: acc.id, amount: 200, kind: "accrual", reason: "x", ref: null, actorId: null, opId: "op-over" }, T0);
-    expect(over).toEqual({ ok: false, reason: "Исчерпан сезонный лимит эмиссии" });
+    expect(over.ok).toBe(false);
+    if (!over.ok) expect(over.reason).toContain("Исчерпан сезонный лимит эмиссии");
   });
 
   it("положительная и отрицательная, с записью в аудит", async () => {

@@ -68,7 +68,8 @@ describe("промокоды и QR", () => {
     const { sql, rand, owner, a } = await setup();
     const code = await createCode(sql, rand, { kind: "promo", value: 200, maxActivations: 10, hours: 24, label: null, createdBy: owner.id }, T0);
     const r = await activateCode(sql, { ...opts, capDay: 100 }, { code: code.code, accountId: a.id, accountCreatedAt: a.created_at, opId: "op1" }, T0 + 10);
-    expect(r).toEqual({ ok: false, reason: "Исчерпан суточный лимит начисления" });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.reason).toContain("Исчерпан суточный лимит начисления");
     const rows = await sql.all<{ used_count: number }>("SELECT used_count FROM codes WHERE id = ?", code.id);
     expect(rows[0]!.used_count).toBe(0);
   });

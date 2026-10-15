@@ -1,6 +1,6 @@
 import type { Sql } from "../types";
 import { DomainError } from "../types";
-import { audit } from "../audit";
+import { audit, auditRich } from "../audit";
 
 export interface ReportRow {
   id: number;
@@ -52,7 +52,7 @@ export async function answerReport(
     input.reportId,
   );
   if (r.changes !== 1) throw new DomainError("Обращение не найдено");
-  await audit(sql, ts, input.byId, "report_answer", input.reportId, input.answer);
+  await auditRich(sql, ts, input.byId, "report_answer", input.reportId, input.answer, { report_id: input.reportId, answer: input.answer });
   const rows = await sql.all<ReportRow>("SELECT * FROM reports WHERE id = ? LIMIT 1", input.reportId);
   return rows[0]!;
 }

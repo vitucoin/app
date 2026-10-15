@@ -2,7 +2,7 @@ import type { CreditNotifier, LedgerRow, Sql, Stmt } from "../types";
 import { DomainError } from "../types";
 import { balanceOf } from "./accounts";
 import { dayKey, monthKey } from "../time";
-import { audit } from "../audit";
+import { audit, auditRich } from "../audit";
 
 export interface TransferInput {
   fromId: number;
@@ -77,21 +77,24 @@ export async function accrueChecks(
     `SELECT COALESCE(SUM(amount),0) AS total FROM ledger
      WHERE kind IN ('accrual','bonus') AND (reason IS NULL OR reason != 'тестовое начисление')`,
   );
-  if ((season[0]?.total ?? 0) + amount > opts.capSeason) return { ok: false, reason: "Исчерпан сезонный лимит эмиссии" };
+  if ((season[0]?.total ?? 0) + amount > opts.capSeason)
+    return { ok: false, reason: `Исчерпан сезонный лимит эмиссии: всего за сезон ${season[0]?.total ?? 0} из ${opts.capSeason} витов, запрошено ${amount}.` };
 
   const month = await sql.all<{ total: number }>(
     "SELECT total FROM accrual_counters WHERE account_id = ? AND period = ?",
     toId,
     mKey,
   );
-  if ((month[0]?.total ?? 0) + amount > opts.capMonth) return { ok: false, reason: "Исчерпан месячный лимит начисления" };
+  if ((month[0]?.total ?? 0) + amount > opts.capMonth)
+    return { ok: false, reason: `Исчерпан месячный лимит начисления: за этот месяц уже ${month[0]?.total ?? 0} из ${opts.capMonth} витов, запрошено ${amount}.` };
 
   const day = await sql.all<{ total: number }>(
     "SELECT total FROM accrual_counters WHERE account_id = ? AND period = ?",
     toId,
     dKey,
   );
-  if ((day[0]?.total ?? 0) + amount > opts.capDay) return { ok: false, reason: "Исчерпан суточный лимит начисления" };
+  if ((day[0]?.total ?? 0) + amount > opts.capDay)
+    return { ok: false, reason: `Исчерпан суточный лимит начисления: за сегодня уже ${day[0]?.total ?? 0} из ${opts.capDay} витов, запрошено ${amount}. Лимит обновляется каждый день.` };
 
   return { ok: true };
 }
@@ -166,7 +169,7 @@ export async function correct(
     }, ts);
     if (!r.ok) return r;
     if (notify) await notify({ accountId: input.accountId, amount: input.amount, reason: input.reason });
-    await audit(sql, ts, input.actorId, "correction", input.accountId, `+${input.amount} ${input.reason}`);
+    await auditRich(sql, ts, input.actorId, "correction", input.accountId, `+${input.amount} ${input.reason}`, { amount: input.amount, reason: input.reason, op_id: input.opId });
     return { ok: true };
   }
   const amount = -input.amount;
@@ -180,7 +183,7 @@ export async function correct(
     },
     { sql: "UPDATE balances SET balance = balance - ?, updated_at = ? WHERE account_id = ?", params: [amount, ts, input.accountId] },
   ]);
-  await audit(sql, ts, input.actorId, "correction", input.accountId, `-${amount} ${input.reason}`);
+  await auditRich(sql, ts, input.actorId, "correction", input.accountId, `-${amount} ${input.reason}`, { amount: -amount, reason: input.reason, op_id: input.opId });
   return { ok: true };
 }
 

@@ -29,8 +29,8 @@ export interface Settings {
 export const DEFAULT_SETTINGS: Settings = {
   loginLength: 6,
   loginAlphabet: "ABCDEFGHJKMNPQRSTUVWXYZ23456789",
-  capMonth: 1000,
-  capDay: 150,
+  capMonth: 5000,
+  capDay: 1000,
   capSeason: 300000,
   qrOldPercent: 65,
   qrUsesPerAccount: 5,

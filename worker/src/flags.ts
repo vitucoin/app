@@ -10,7 +10,7 @@ export interface FlagStore {
 }
 
 export interface WizardState {
-  kind: "send" | "report" | "report_answer" | "task" | "task_apply" | "task_review" | "market_new" | "market_delivery" | "market_dispute" | "search" | "promo" | "lot_message" | "me_name";
+  kind: "send" | "report" | "report_answer" | "task" | "task_apply" | "task_review" | "market_new" | "market_delivery" | "market_dispute" | "market_reject" | "search" | "promo" | "lot_message" | "me_name";
   step: number;
   data: Record<string, string>;
 }
