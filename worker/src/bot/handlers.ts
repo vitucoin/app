@@ -697,7 +697,11 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
 
     if (!sections.length) sections.push("Активных заказов и заявок пока нет. Задания школы — в /tasks, задания участников — в /market.");
     kb.text("Обновить", moData(p)).row();
-    const resolved = outgoing.filter((a) => a.status !== "pending").length + taskSubs.filter((s) => s.status !== "pending").length;
+    const doneCount = (await sql.all<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM market_orders WHERE (buyer_id = ? OR seller_id = ?) AND status IN ('released','refunded')",
+      acc.id, acc.id,
+    ))[0]?.n ?? 0;
+    const resolved = outgoing.filter((a) => a.status !== "pending").length + doneCount + taskSubs.filter((s) => s.status !== "pending").length;
     if (resolved) kb.text(`История (${resolved})`, "mo_arch:0");
     return { text: sections.join("\n"), kb };
   }
@@ -1333,7 +1337,7 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     const lines: string[] = [];
     for (const c of rows.slice(0, 20)) {
       const acts = await codeActivations(sql, c.id);
-      lines.push(`${c.code} · ${c.kind === "qr" ? "QR" : "промокод"} · ${fmt(c.value)} · активаций ${c.used_count}/${c.max_activations} · всего откликов: ${acts.length}${c.active ? "" : " · удалён"}`);
+      lines.push(`${c.code} · ${c.kind === "qr" ? "QR" : "промокод"} · ${fmt(c.value)} · активаций ${c.used_count}/${c.max_activations} · всего активаций: ${acts.length}${c.active ? "" : " · удалён"}`);
     }
     lines.push("", "Удалить код: /code del КОД (неиспользованные активации сгорают).");
     await ctx.reply(lines.join("\n"));
