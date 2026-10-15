@@ -307,8 +307,10 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     const acc = await findByTgId(sql, ctx.from.id);
     if (!acc) return ctx.answerCallbackQuery("Сначала /start");
     const { text, kb } = await historyView(acc, Number(ctx.match![1]));
-    await ctx.editMessageText(text, { reply_markup: kb });
+    // Ответ до правки: при неизменном тексте editMessageText бросает
+    // «message is not modified», и крутилка на кнопке иначе висит до таймаута.
     await ctx.answerCallbackQuery();
+    await ctx.editMessageText(text, { reply_markup: kb });
   });
 
   async function sendStart(ctx: Context, acc: AccountRow): Promise<void> {
@@ -460,8 +462,8 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     const acc = await findByTgId(sql, ctx.from.id);
     if (!acc) return ctx.answerCallbackQuery("Сначала /start");
     const { text, kb } = await myReportsPage(acc, Number(ctx.match![1]));
-    await ctx.editMessageText(text, kb.inline_keyboard.length ? { reply_markup: kb } : undefined);
     await ctx.answerCallbackQuery();
+    await ctx.editMessageText(text, kb.inline_keyboard.length ? { reply_markup: kb } : undefined);
   });
 
   /**
@@ -499,8 +501,8 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     for (const r of rows) kb.text(`#${r.number} ${r.tag}`, `report:${r.id}`).row();
     if (page > 0) kb.text("Назад", `reports:${page - 1}:${tag ?? ""}`);
     if (rows.length === 3) kb.text("Дальше", `reports:${page + 1}:${tag ?? ""}`);
-    await ctx.editMessageText(rows.map((r) => `${r.number} [${r.tag}] ${r.text ?? ""}`).join("\n") || "Новых жалоб нет.", { reply_markup: kb });
     await ctx.answerCallbackQuery();
+    await ctx.editMessageText(rows.map((r) => `${r.number} [${r.tag}] ${r.text ?? ""}`).join("\n") || "Новых жалоб нет.", { reply_markup: kb });
   });
 
   bot.callbackQuery(/^report:(\d+)$/, async (ctx) => {
@@ -751,16 +753,16 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     const acc = await findByTgId(sql, ctx.from.id);
     if (!acc) return ctx.answerCallbackQuery("Сначала /start");
     const { text, kb } = await myOrdersArchive(acc, Number(ctx.match![1]));
-    await ctx.editMessageText(text, { parse_mode: "HTML", reply_markup: kb });
     await ctx.answerCallbackQuery();
+    await ctx.editMessageText(text, { parse_mode: "HTML", reply_markup: kb });
   });
 
   bot.callbackQuery(/^mo:(\d+):(\d+):(\d+):(\d+)$/, async (ctx) => {
     const acc = await findByTgId(sql, ctx.from.id);
     if (!acc) return ctx.answerCallbackQuery("Сначала /start");
     const { text, kb } = await myOrdersView(acc, moPages(ctx.callbackQuery.data.replace(/^mo:/, "")));
-    await ctx.editMessageText(text, { parse_mode: "HTML", reply_markup: kb });
     await ctx.answerCallbackQuery();
+    await ctx.editMessageText(text, { parse_mode: "HTML", reply_markup: kb });
   });
 
   bot.command("myorders", async (ctx) => {
