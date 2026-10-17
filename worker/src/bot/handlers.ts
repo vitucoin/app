@@ -167,7 +167,26 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     await ctx.reply(`${startText(String(acc.login ?? ""), await balanceOf(sql, acc.id))}${codeLine}`, { parse_mode: "HTML", reply_markup: kb });
   });
 
-  /** Навигация из приветствия: те же экраны, что и команды, но без набора текста. */
+  /** Навигация из приветствия: экраны заменяют текущее сообщение и имеют «Назад» в /start. */
+  const navKb = (kb: InlineKeyboard): InlineKeyboard => {
+    kb.row();
+    kb.text("Назад", "nav_start");
+    return kb;
+  };
+
+  bot.callbackQuery(/^nav_start$/, async (ctx) => {
+    const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
+    if (!acc) return ctx.answerCallbackQuery("Сначала /start");
+    const kb = new InlineKeyboard();
+    if (acc.login) kb.copyText("Скопировать логин", { text: acc.login }).row();
+    kb.text("Мои виты", "me_menu").text("История", "hist:0").row()
+      .text("Задания школы", "nav_tasks").text("Рынок", "nav_market").row()
+      .text("Мои заказы и заявки", "nav_orders").text("Обращение", "nav_report").row()
+      .text("Справка", "nav_help");
+    await ctx.answerCallbackQuery();
+    await ctx.editMessageText(startText(String(acc.login ?? ""), await balanceOf(sql, acc.id)), { parse_mode: "HTML", reply_markup: kb });
+  });
+
   bot.callbackQuery(/^me_menu$/, async (ctx) => {
     const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
     if (!acc) return ctx.answerCallbackQuery("Сначала /start");
@@ -175,8 +194,9 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     const kb = new InlineKeyboard();
     if (acc.login) kb.copyText("Скопировать логин", { text: acc.login });
     kb.text("Изменить имя", "me_name");
+    navKb(kb);
     await ctx.answerCallbackQuery();
-    await ctx.reply(
+    await ctx.editMessageText(
       [
         `Логин: ${acc.login ?? "—"}`,
         `Имя: ${acc.nick ?? "—"}`,
@@ -189,45 +209,53 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
 
   bot.callbackQuery(/^nav_tasks$/, async (ctx) => {
     const from = ctx.from; if (!from) return;
-    await ctx.answerCallbackQuery();
-    if (!(await isModuleOn(flags, "tasks"))) return ctx.reply("Задания временно отключены.");
+    if (!(await isModuleOn(flags, "tasks"))) return ctx.answerCallbackQuery("Задания временно отключены");
     const acc = await findByTgId(sql, from.id);
-    if (!acc) return ctx.reply("Сначала отправьте /start, чтобы зарегистрироваться.");
+    if (!acc) return ctx.answerCallbackQuery("Сначала /start");
     const rows = await listOpenTasks(sql, nowSec());
-    if (!rows.length) return ctx.reply("Открытых заданий сейчас нет. Загляните позже.");
-    await ctx.reply("Задания школы: выполните задание, пришлите доказательство — администрация проверит и начислит награду. Статус откликов — в /myorders.");
-    for (const t of rows) {
-      const kb = new InlineKeyboard().text("Откликнуться", `task:apply:${t.id}`);
-      const slots = t.slots !== null ? `\nСвободных мест: ${Math.max(0, t.slots - t.taken_count)}` : "";
-      await ctx.reply(
-        `Задание #${t.id}: ${t.title}\n${t.description ?? ""}\nНаграда: ${fmt(t.price)}${slots}\nПодтверждение: ${PROOF_LABEL[t.proof] ?? t.proof}`,
-        { reply_markup: kb },
-      );
+    const kb = new InlineKeyboard();
+    const lines: string[] = [];
+    if (!rows.length) lines.push("Открытых заданий сейчас нет. Загляните позже.");
+    else {
+      lines.push("Задания школы: выполните задание, пришлите доказательство — администрация проверит и начислит награду.");
+      for (const t of rows) {
+        const slots = t.slots !== null ? `\nСвободных мест: ${Math.max(0, t.slots - t.taken_count)}` : "";
+        lines.push(`\nЗадание #${t.id}: ${t.title}\n${t.description ?? ""}\nНаграда: ${fmt(t.price)}${slots}\nПодтверждение: ${PROOF_LABEL[t.proof] ?? t.proof}`);
+        kb.text("Откликнуться", `task:apply:${t.id}`).row();
+      }
     }
+    navKb(kb);
+    await ctx.answerCallbackQuery();
+    await ctx.editMessageText(lines.join("\n"), { reply_markup: kb });
   });
 
   bot.callbackQuery(/^nav_market$/, async (ctx) => {
     const from = ctx.from; if (!from) return;
-    await ctx.answerCallbackQuery();
     const acc = await findByTgId(sql, from.id);
-    if (!acc) return ctx.reply("Сначала отправьте /start, чтобы зарегистрироваться.");
+    if (!acc) return ctx.answerCallbackQuery("Сначала /start");
     const rows = await listMarketLots(sql);
-    if (!rows.length) return ctx.reply("На рынке пока нет заданий. Предложить своё — /market_new.");
-    const authors = await loginMap(rows.map((r) => r.author_id));
-    for (const lot of rows) {
-      await ctx.reply(
-        `Задание #${lot.id}: ${lot.title}\n${lot.description}\nЦена: ${fmt(lot.price)} · Заказчик: ${authors.get(lot.author_id) ?? "—"}${lot.proof_required ? "\nПонадобится фото или видео результата" : ""}`,
-        { reply_markup: new InlineKeyboard().text("Взять задание", `market_apply:${lot.id}`) },
-      );
+    const kb = new InlineKeyboard();
+    const lines: string[] = [];
+    if (!rows.length) lines.push("На рынке пока нет заданий. Предложить своё — /market_new.");
+    else {
+      const authors = await loginMap(rows.map((r) => r.author_id));
+      for (const lot of rows) {
+        lines.push(`Задание #${lot.id}: ${lot.title}\n${lot.description}\nЦена: ${fmt(lot.price)} · Заказчик: ${authors.get(lot.author_id) ?? "—"}${lot.proof_required ? "\nПонадобится фото или видео результата" : ""}`);
+        kb.text("Взять задание", `market_apply:${lot.id}`).row();
+      }
     }
+    navKb(kb);
+    await ctx.answerCallbackQuery();
+    await ctx.editMessageText(lines.join("\n\n"), { reply_markup: kb });
   });
 
   bot.callbackQuery(/^nav_orders$/, async (ctx) => {
     const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
     if (!acc) return ctx.answerCallbackQuery("Сначала /start");
     const { text, kb } = await myOrdersView(acc, moPages());
+    navKb(kb);
     await ctx.answerCallbackQuery();
-    await ctx.reply(text, { parse_mode: "HTML", reply_markup: kb });
+    await ctx.editMessageText(text, { parse_mode: "HTML", reply_markup: kb });
   });
 
   bot.callbackQuery(/^nav_report$/, async (ctx) => {
@@ -239,15 +267,18 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     settings.reportTags.forEach((tag, i) => {
       kb.text(tag, `rep_tag:${i}`).row();
     });
+    navKb(kb);
     await wizPut(from.id, { kind: "report", step: 0, data: {} });
     await ctx.answerCallbackQuery();
-    await ctx.reply("О чём обращение? Выберите тему:", { reply_markup: kb });
+    await ctx.editMessageText("О чём обращение? Выберите тему:", { reply_markup: kb });
   });
 
   bot.callbackQuery(/^nav_help$/, async (ctx) => {
     const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
+    if (!acc) return ctx.answerCallbackQuery("Сначала /start");
+    const kb = navKb(new InlineKeyboard());
     await ctx.answerCallbackQuery();
-    await ctx.reply(helpText(acc?.role ?? "user", deps.testMode), { parse_mode: "HTML" });
+    await ctx.editMessageText(helpText(acc.role, deps.testMode), { parse_mode: "HTML", reply_markup: kb });
   });
 
   bot.command("me", async (ctx) => {
@@ -285,13 +316,14 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     const p = Math.max(0, page);
     const rows = await history(sql, acc.id, HISTORY_PAGE + 1, p * HISTORY_PAGE);
     const slice = rows.slice(0, HISTORY_PAGE);
+    const counterparties = await loginMap(slice.filter((r) => r.counterparty != null).map((r) => r.counterparty!));
     const kb = new InlineKeyboard();
     if (p > 0) kb.text("Назад", `hist:${p - 1}`);
     if (rows.length > HISTORY_PAGE) kb.text("Дальше", `hist:${p + 1}`);
     if (kb.inline_keyboard.length) kb.row();
     kb.text("Обновить", `hist:${p}`);
     const text = slice.length
-      ? [`Операции, страница ${p + 1}:`, ...slice.map(historyLine)].join("\n")
+      ? [`Операции, страница ${p + 1}:`, ...slice.map((r) => historyLine({ ...r, counterpartyLogin: r.counterparty != null ? counterparties.get(r.counterparty) ?? null : null }))].join("\n")
       : "Операций пока нет.";
     return { text, kb };
   }
@@ -309,7 +341,7 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     const { text, kb } = await historyView(acc, Number(ctx.match![1]));
     // Ответ до правки: при неизменном тексте editMessageText бросает
     // «message is not modified», и крутилка на кнопке иначе висит до таймаута.
-    await ctx.answerCallbackQuery();
+    await ctx.answerCallbackQuery("Обновлено");
     await ctx.editMessageText(text, { reply_markup: kb });
   });
 
@@ -462,7 +494,7 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     const acc = await findByTgId(sql, ctx.from.id);
     if (!acc) return ctx.answerCallbackQuery("Сначала /start");
     const { text, kb } = await myReportsPage(acc, Number(ctx.match![1]));
-    await ctx.answerCallbackQuery();
+    await ctx.answerCallbackQuery("Обновлено");
     await ctx.editMessageText(text, kb.inline_keyboard.length ? { reply_markup: kb } : undefined);
   });
 
@@ -753,7 +785,7 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     const acc = await findByTgId(sql, ctx.from.id);
     if (!acc) return ctx.answerCallbackQuery("Сначала /start");
     const { text, kb } = await myOrdersArchive(acc, Number(ctx.match![1]));
-    await ctx.answerCallbackQuery();
+    await ctx.answerCallbackQuery("Обновлено");
     await ctx.editMessageText(text, { parse_mode: "HTML", reply_markup: kb });
   });
 
@@ -761,7 +793,7 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     const acc = await findByTgId(sql, ctx.from.id);
     if (!acc) return ctx.answerCallbackQuery("Сначала /start");
     const { text, kb } = await myOrdersView(acc, moPages(ctx.callbackQuery.data.replace(/^mo:/, "")));
-    await ctx.answerCallbackQuery();
+    await ctx.answerCallbackQuery("Обновлено");
     await ctx.editMessageText(text, { parse_mode: "HTML", reply_markup: kb });
   });
 
@@ -1112,8 +1144,12 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     const kind = ctx.match[1]!;
     const page = Number(ctx.match[2] ?? 0);
     const { text, kb } = await queueView(kind, page);
-    await ctx.answerCallbackQuery();
-    await ctx.reply(text, { reply_markup: kb });
+    await ctx.answerCallbackQuery("Обновлено");
+    try {
+      await ctx.editMessageText(text, { reply_markup: kb });
+    } catch {
+      await ctx.reply(text, { reply_markup: kb });
+    }
   });
 
   /** Карточка объявления рынка для модератора: прочитать, снять, написать автору. */
@@ -1478,13 +1514,11 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
 
   bot.callbackQuery(/^tw_slots:(-|\d+)$/, async (ctx) => {
     const st = await wizGet(ctx.from.id);
-    // Мастер одноразовый: после создания задания состояние сброшено, и повторный
-    // клик по старой кнопке не должен пугать технической диагностикой.
+    // Повторный клик после создания задания: состояние уже сброшено.
+    // Сообщение информационное, не ошибка — задание уже создано.
     if (!st || st.kind !== "task" || st.step < 3) {
-      return ctx.answerCallbackQuery("Диалог создания задания уже завершён: задание создано или отменено. Новое задание — /task new");
+      return ctx.answerCallbackQuery("Задание уже создано. Новое — /task new");
     }
-    // Кнопки подтверждения могут прийти позже мест (или наоборот): если подтверждение
-    // ещё не выбрано — не роняем мастера, а просим выбрать его первым.
     if (!st.data.proof) {
       await ctx.answerCallbackQuery();
       return ctx.reply("Сначала выберите, как подтвердить выполнение:", { reply_markup: proofKeyboard() });
@@ -1495,7 +1529,8 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
 
   bot.callbackQuery(/^mn_proof:(0|1)$/, async (ctx) => {
     const st = await wizGet(ctx.from.id);
-    if (!st || st.kind !== "market_new" || st.step !== 3) return ctx.answerCallbackQuery("Создайте задание заново: /market_new");
+    // Повторный клик после отправки на модерацию: состояние уже сброшено.
+    if (!st || st.kind !== "market_new" || st.step !== 3) return ctx.answerCallbackQuery("Задание уже отправлено на проверку. Новое — /market_new");
     const acc = await findByTgId(sql, ctx.from.id);
     if (!acc) return ctx.answerCallbackQuery("Сначала /start");
     await wizDrop(ctx.from.id);
@@ -1595,8 +1630,14 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
 
     if (st.kind === "market_new") {
       const acc = await findByTgId(sql, from.id); if (!acc) return;
-      if (st.step === 0) { st.data.title = text; st.step = 1; await wizPut(from.id, st); return ctx.reply("Шаг 2: опишите, что нужно сделать и что получит исполнитель."); }
-      if (st.step === 1) { st.data.description = text; st.step = 2; await wizPut(from.id, st); return ctx.reply("Шаг 3: цена в витах. Напишите целое число."); }
+      if (st.step === 0) {
+        if (text.length > 200) return ctx.reply("Название слишком длинное (до 200 символов). Напишите короче.");
+        st.data.title = text; st.step = 1; await wizPut(from.id, st); return ctx.reply("Шаг 2: опишите, что нужно сделать и что получит исполнитель.");
+      }
+      if (st.step === 1) {
+        if (text.length > 1000) return ctx.reply("Описание слишком длинное (до 1000 символов). Напишите короче.");
+        st.data.description = text; st.step = 2; await wizPut(from.id, st); return ctx.reply("Шаг 3: цена в витах. Напишите целое число.");
+      }
       if (st.step === 2) {
         const price = Number(text);
         if (!Number.isInteger(price) || price <= 0) return ctx.reply("Цена — целое положительное число в витах. Напишите ещё раз.");
@@ -1708,11 +1749,13 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
       const acc = await findByTgId(sql, from.id);
       if (!acc || (acc.role !== "owner" && acc.role !== "admin")) return ctx.reply("Недостаточно прав: задания создаёт администрация.");
       if (st.step === 0) {
+        if (text.length > 200) return ctx.reply("Название слишком длинное (до 200 символов). Напишите короче.");
         d.title = text;
         await wizPut(from.id, { kind: "task", step: 1, data: d });
         return ctx.reply("Шаг 2: опишите, что нужно сделать. Если описания нет, отправьте «-».");
       }
       if (st.step === 1) {
+        if (text !== "-" && text.length > 1000) return ctx.reply("Описание слишком длинное (до 1000 символов). Напишите короче или отправьте «-».");
         d.description = text === "-" ? "" : text;
         await wizPut(from.id, { kind: "task", step: 2, data: d });
         const { lo, hi } = priceBounds(settings);

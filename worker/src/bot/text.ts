@@ -173,8 +173,9 @@ function fmtPluralRatings(n: number): string {
   return `${n} оценок`;
 }
 
-/** Строка истории операций: время, знак, сумма, тип, причина, номер. */
-export function historyLine(r: { id: number; direction: "in" | "out"; amount: number; kind: string; reason: string | null; ts?: number }): string {
+/** Строка истории операций: время, знак, сумма, тип, контрагент, причина, номер. */
+export function historyLine(r: { id: number; direction: "in" | "out"; amount: number; kind: string; reason: string | null; ts?: number; counterpartyLogin?: string | null }): string {
   const when = r.ts != null ? `${fmtTs(r.ts)} · ` : "";
-  return `${when}${r.direction === "in" ? "+" : "−"}${fmtAmount(r.amount)} · ${kindLabel(r.kind)}${r.reason ? ` · ${r.reason}` : ""} · #${r.id}`;
+  const who = r.counterpartyLogin ? ` · ${r.counterpartyLogin}` : "";
+  return `${when}${r.direction === "in" ? "+" : "−"}${fmtAmount(r.amount)} · ${kindLabel(r.kind)}${who}${r.reason ? ` · ${r.reason}` : ""} · #${r.id}`;
 }
