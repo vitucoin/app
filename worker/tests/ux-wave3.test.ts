@@ -171,7 +171,7 @@ describe("мастер задания: повторный клик после з
     expect(tasks).toHaveLength(1);
     // повторный клик по старой кнопке: дружелюбный отказ, задание не дублируется
     await bot.handleUpdate(callback(7, admin.tg_id!, "tw_slots:3"));
-    expect(answers.at(-1)).toContain("уже завершён");
+    expect(answers.at(-1)).toContain("уже создано");
     expect(answers.at(-1)).not.toContain("Мастер потерян");
     expect(await sql.all("SELECT id FROM tasks")).toHaveLength(1);
   });

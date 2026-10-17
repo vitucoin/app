@@ -219,8 +219,8 @@ export async function grantApprovedTaskReward(
   const reward = rows[0];
   if (!reward) return { ok: false, reason: "Начисление не найдено" };
   if (reward.status !== "pending") return { ok: false, reason: "Начисление уже проведено" };
-  const checks = await accrueChecks(sql, opts, reward.account_id, reward.price, ts);
-  if (!checks.ok) return checks;
+  // Награда за одобренное задание выплачивается всегда: капы ограничивают эмиссию
+  // по кодам, но не обещанную награду за выполненную работу.
 
   const results = await sql.batch([
     { sql: "UPDATE task_reward_queue SET status = 'granted', granted_at = ?, granted_by = ? WHERE submission_id = ? AND status = 'pending'", params: [ts, input.ownerId, input.submissionId] },

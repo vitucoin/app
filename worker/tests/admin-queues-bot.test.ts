@@ -22,12 +22,14 @@ async function setup() {
   const user = await register(sql, DEFAULT_SETTINGS, rand, { tgId: 1, nick: "User", tgUsername: "user" }, T0);
   const bot = new Bot(TOKEN, { botInfo: BOT_INFO as never });
   const sent: Array<{ chatId: unknown; text: string; reply_markup?: unknown }> = [];
+  const edited: Array<{ chatId: unknown; text: string; reply_markup?: unknown }> = [];
   bot.api.config.use(((_prev: unknown, method: string, payload: Record<string, any>) => {
     if (method === "sendMessage") sent.push({ chatId: payload.chat_id, text: payload.text ?? "", reply_markup: payload.reply_markup });
+    if (method === "editMessageText") edited.push({ chatId: payload.chat_id, text: payload.text ?? "", reply_markup: payload.reply_markup });
     return Promise.resolve({ ok: true, result: true });
   }) as never);
   registerHandlers(bot, { sql, flags: memFlagStore(), kv: makeFakeKv(() => T0), settings: { ...DEFAULT_SETTINGS }, rand, testMode: false });
-  return { sql, owner, user, bot, sent };
+  return { sql, owner, user, bot, sent, edited };
 }
 
 function cmd(updateId: number, tgId: number, text: string) {
@@ -44,20 +46,20 @@ function text(updateId: number, tgId: number, body: string) {
 
 describe("админские очереди в боте", () => {
   it("вкладка жалоб показывает новые жалобы с кнопками открытия", async () => {
-    const { sql, bot, owner, user, sent } = await setup();
+    const { sql, bot, owner, user, sent, edited } = await setup();
     await createReport(sql, { accountId: user.id, tag: "перевод", text: "Перевод пропал", refKind: null, refId: null }, T0);
     await bot.handleUpdate(cmd(1, owner.tg_id!, "/admin"));
     await bot.handleUpdate(callback(2, owner.tg_id!, "admin_queue:reports"));
-    const list = sent[sent.length - 1]!;
+    const list = edited[edited.length - 1]!;
     expect(list.text).toContain("R-000001");
     expect(JSON.stringify(list.reply_markup)).toContain("report:1");
   });
 
   it("вкладка «Задания рынка на модерации» показывает объявление с названием, ценой, автором и описанием", async () => {
-    const { sql, bot, owner, user, sent } = await setup();
+    const { sql, bot, owner, user, edited } = await setup();
     await createMarketLot(sql, { authorId: user.id, title: "Сделать сайт", description: "Лендинг на три экрана", price: 300, proofRequired: true, ts: T0 });
     await bot.handleUpdate(callback(1, owner.tg_id!, "admin_queue:market_lots"));
-    const list = sent[sent.length - 1]!;
+    const list = edited[edited.length - 1]!;
     expect(list.text).toContain("Сделать сайт");
     expect(list.text).toContain("300 витов");
     expect(list.text).toContain(user.login!);
@@ -66,11 +68,11 @@ describe("админские очереди в боте", () => {
   });
 
   it("вкладка «Опубликованные задания рынка» показывает карточку с чтением, снятием и сообщением автору", async () => {
-    const { sql, bot, owner, user, sent } = await setup();
+    const { sql, bot, owner, user, sent, edited } = await setup();
     const lot = await createMarketLot(sql, { authorId: user.id, title: "Уборка", description: "Кабинет 12", price: 50, proofRequired: false, ts: T0 });
     await moderateMarketLot(sql, { lotId: lot.id, moderatorId: owner.id, approve: true, reason: null, ts: T0 + 1 });
     await bot.handleUpdate(callback(1, owner.tg_id!, "admin_queue:market_published"));
-    const list = sent[sent.length - 1]!;
+    const list = edited[edited.length - 1]!;
     expect(list.text).toContain("Уборка");
     expect(JSON.stringify(list.reply_markup)).toContain("lot_view:1");
     await bot.handleUpdate(callback(2, owner.tg_id!, "lot_view:1"));
@@ -97,11 +99,11 @@ describe("админские очереди в боте", () => {
   });
 
   it("«Отклики на задания» показывают доказательство и логин участника", async () => {
-    const { sql, bot, owner, user, sent } = await setup();
+    const { sql, bot, owner, user, edited } = await setup();
     const task = await createTask(sql, { small: [20, 50], medium: [50, 150], large: [150, 500] }, { title: "Афиша", description: null, price: 30, category: "small", proof: "optional", slots: null, expiresAt: null, createdBy: owner.id }, T0);
     await submitTask(sql, { taskId: task.id, accountId: user.id, proofFileId: null, comment: "сделал" }, T0 + 1);
     await bot.handleUpdate(callback(1, owner.tg_id!, "admin_queue:task_submissions"));
-    const list = sent[sent.length - 1]!;
+    const list = edited[edited.length - 1]!;
     expect(list.text).toContain("Афиша");
     expect(list.text).toContain(user.login!);
     expect(list.text).toContain("сделал");
