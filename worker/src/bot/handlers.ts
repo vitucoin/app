@@ -736,7 +736,7 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
       acc.id, acc.id,
     ))[0]?.n ?? 0;
     const resolved = outgoing.filter((a) => a.status !== "pending").length + doneCount + taskSubs.filter((s) => s.status !== "pending").length;
-    if (resolved) kb.text(`История (${resolved})`, "mo_arch:0");
+    kb.text(resolved ? `История (${resolved})` : "История", "mo_arch:0");
     return { text: sections.join("\n"), kb };
   }
 
@@ -911,7 +911,12 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
 
   async function showSearch(ctx: Context, viewer: AccountRow, query: string): Promise<void> {
     const found = await searchByLogin(sql, query, 5);
-    if (!found.length) return void (await ctx.reply(`Участник с логином «${query.trim().toUpperCase()}» не найден. Логин — 6 символов, как в /me у получателя.`));
+    if (!found.length) {
+      // Запрос из одних спецсимволов — не «участник не найден», а «поиск не дал результатов».
+      const prefix = query.trim().toUpperCase().replace(/[%_]/g, "");
+      if (!prefix) return void (await ctx.reply("Поиск не дал результатов. Логин — 6 символов из латиницы и цифр, как в /me у получателя."));
+      return void (await ctx.reply(`Участник с логином «${query.trim().toUpperCase()}» не найден. Логин — 6 символов, как в /me у получателя.`));
+    }
     if (found.length === 1) return profileCard(ctx, viewer.id, found[0]!);
     const kb = new InlineKeyboard();
     for (const a of found) kb.text(a.nick ? `${a.login} · ${a.nick}` : String(a.login), `search_pick:${a.id}`).row();
@@ -1345,8 +1350,17 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     const maxAct = Number(parts[3]);
     const hours = Number(parts[4]);
     const label = parts.slice(5).join(" ") || null;
-    if ((kind !== "qr" && kind !== "promo") || !Number.isInteger(value) || value <= 0 || !Number.isInteger(maxAct) || maxAct <= 0 || !Number.isFinite(hours) || hours <= 0) {
-      return ctx.reply("Формат: /code new qr|promo СУММА АКТИВАЦИЙ ЧАСЫ ПОДПИСЬ.\nqr — картинка QR со ссылкой на бота, promo — код, который вводят командой /promo.");
+    if (kind !== "qr" && kind !== "promo") {
+      return ctx.reply(`Тип кода должен быть «qr» или «promo», а не «${kind}». Формат: /code new qr|promo СУММА АКТИВАЦИЙ ЧАСЫ [ПОДПИСЬ].`);
+    }
+    if (!Number.isInteger(value) || value <= 0) {
+      return ctx.reply(`Сумма кода должна быть целым положительным числом витов, а не «${parts[2] ?? ""}».`);
+    }
+    if (!Number.isInteger(maxAct) || maxAct <= 0) {
+      return ctx.reply(`Число активаций должно быть целым положительным, а не «${parts[3] ?? ""}».`);
+    }
+    if (!Number.isFinite(hours) || hours <= 0) {
+      return ctx.reply(`Срок действия должен быть положительным числом часов, а не «${parts[4] ?? ""}».`);
     }
     const row = await createCode(sql, deps.rand, { kind, value, maxActivations: maxAct, hours, label, createdBy: acc.id }, nowSec());
     const link = `https://t.me/${botUsername}?start=${row.code}`;
