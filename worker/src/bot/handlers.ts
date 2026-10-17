@@ -1516,8 +1516,8 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
 
   bot.callbackQuery(/^tw_proof:(none|optional|required)$/, async (ctx) => {
     const st = await wizGet(ctx.from.id);
-    // Сначала фиксируем шаг в хранилище, ПОТОМ шлём кнопки: иначе следующий клик
-    // может прочитать старый step и ответить «Сначала создайте задание».
+    // Повторный клик после создания задания: маркер завершения вместо ошибки.
+    if (st?.kind === "task_done") return ctx.answerCallbackQuery(`Задание #${st.data.taskId ?? ""} уже создано. Новое — /task new`);
     if (!st || st.kind !== "task" || st.step < 3) return ctx.answerCallbackQuery("Диалог создания задания не начат или уже завершён. Начните заново: /task new");
     st.data.proof = ctx.match[1]!;
     st.step = 4;
@@ -1528,8 +1528,10 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
 
   bot.callbackQuery(/^tw_slots:(-|\d+)$/, async (ctx) => {
     const st = await wizGet(ctx.from.id);
-    // Повторный клик после создания задания: состояние уже сброшено.
-    // Сообщение информационное, не ошибка — задание уже создано.
+    // Повторный клик после создания задания: Telegram мог доставить callback дважды
+    // (или двойной тап). Первый клик создал задание; второй отвечает с номером,
+    // а не ошибкой — задание уже опубликовано.
+    if (st?.kind === "task_done") return ctx.answerCallbackQuery(`Задание #${st.data.taskId ?? ""} уже создано. Новое — /task new`);
     if (!st || st.kind !== "task" || st.step < 3) {
       return ctx.answerCallbackQuery("Задание уже создано. Новое — /task new");
     }
@@ -1563,8 +1565,10 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     const acc = await findByTgId(sql, from.id);
     if (!acc || (acc.role !== "owner" && acc.role !== "admin")) return void ctx.reply("Недостаточно прав: задания создаёт администрация.");
     const slots = slotsRaw === "-" ? null : Number(slotsRaw);
-    if (slots !== null && (!Number.isInteger(slots) || slots <= 0)) return void ctx.reply("Число мест — целое положительное число, «-» или кнопка «Без ограничения».");
-    await wizDrop(from.id);
+    if (slots !== null && (!Number.isInteger(slots) || slots <= 0)) {
+      await wizDrop(from.id);
+      return void ctx.reply("Число мест — целое положительное число, «-» или кнопка «Без ограничения».");
+    }
     const price = Number(st.data.price);
     const category = categoryForPrice(price, settings);
     if (!category) {
@@ -1578,8 +1582,12 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
         category, proof: st.data.proof as never,
         slots, expiresAt: null, createdBy: acc.id,
       }, nowSec());
+      // Маркер завершения: повторный callback (двойная доставка или двойной тап)
+      // получит номер задания, а не «мастер потерян».
+      await wizPut(from.id, { kind: "task_done", step: 0, data: { taskId: String(t.id) } });
       return void ctx.reply(`Задание #${t.id} создано: «${t.title}», награда ${fmt(t.price)}. Оно видно участникам в /tasks.`);
     } catch (e) {
+      await wizDrop(from.id);
       return void ctx.reply(`Не удалось создать задание: ${(e as Error).message}`);
     }
   }
