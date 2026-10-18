@@ -212,11 +212,11 @@ export function buildApi(deps: ApiDeps): Hono {
     return disputeMarketOrder(sql, { orderId: intParam(params.id), accountId: acc.id, reason: String(body.reason ?? ""), ts });
   }, { maxAgeSec: FRESH_SEC }));
 
-  app.get("/api/market/lots", withUser(async ({ sql }) => ({ items: await listMarketLots(sql) })));
+  app.get("/api/market/lots", withUser(async ({ sql }, _body, _params, query) => ({ items: await listMarketLots(sql, query.kind === "offer" || query.kind === "want" ? query.kind : undefined) })));
 
   app.post("/api/market/lots", withUser(async ({ sql, flags, acc, ts }, body) => {
     await assertMarketOn(flags);
-    const lot = await createMarketLot(sql, { authorId: acc.id, title: String(body.title ?? ""), description: String(body.description ?? ""), price: Number(body.price), proofRequired: body.proof_required === true, ts });
+    const lot = await createMarketLot(sql, { authorId: acc.id, title: String(body.title ?? ""), description: String(body.description ?? ""), price: Number(body.price), proofRequired: body.proof_required === true, kind: body.kind === "offer" ? "offer" : "want", ts });
     return { ok: true, id: lot.id, moderation_status: lot.moderation_status };
   }, { maxAgeSec: FRESH_SEC }));
 

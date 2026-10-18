@@ -16,17 +16,18 @@ export interface MarketLot {
   created_at: number;
 }
 
-export async function createMarketLot(sql: Sql, input: {authorId: number; title: string; description: string; price: number; proofRequired: boolean; ts: number}): Promise<MarketLot> {
+export async function createMarketLot(sql: Sql, input: {authorId: number; title: string; description: string; price: number; proofRequired: boolean; ts: number; kind?: "offer" | "want"}): Promise<MarketLot> {
   const title = input.title.trim(), description = input.description.trim();
   if (!title || !description) throw new DomainError("Нужны название и описание задания");
   // Минимум 2 вита: при цене 1 комиссия ceil(5%) = 1 и выплата исполнителю
   // равна 0 — заказ невозможно закрыть (F-037).
   if (!Number.isInteger(input.price) || input.price < 2) throw new DomainError("Цена должна быть целым числом не меньше 2 витов");
-  const r = await sql.run("INSERT INTO market_lots (kind,title,description,price,author_id,status,created_at,moderation_status,proof_required) VALUES ('want',?,?,?,?,?,?,?,?)", title, description, input.price, input.authorId, "closed", input.ts, "pending", input.proofRequired ? 1 : 0);
+  const kind = input.kind === "offer" ? "offer" : "want";
+  const r = await sql.run("INSERT INTO market_lots (kind,title,description,price,author_id,status,created_at,moderation_status,proof_required) VALUES (?,?,?,?,?,?,?,?,?)", kind, title, description, input.price, input.authorId, "closed", input.ts, "pending", input.proofRequired ? 1 : 0);
   if (r.changes !== 1) throw new DomainError("Не удалось создать объявление");
   const row = (await sql.all<MarketLot>("SELECT * FROM market_lots ORDER BY id DESC LIMIT 1"))[0];
   if (!row) throw new DomainError("Объявление создано, но не найдено");
-  await audit(sql, input.ts, input.authorId, "market_lot_create", row.id, `price=${input.price}`);
+  await audit(sql, input.ts, input.authorId, "market_lot_create", row.id, `kind=${kind} price=${input.price}`);
   return row;
 }
 
@@ -38,7 +39,8 @@ export async function moderateMarketLot(sql: Sql, input: {lotId: number; moderat
   return {ok: true as const};
 }
 
-export async function listMarketLots(sql: Sql) {
+export async function listMarketLots(sql: Sql, kind?: "offer" | "want") {
+  if (kind) return sql.all<MarketLot>("SELECT * FROM market_lots WHERE status='open' AND moderation_status='approved' AND kind=? ORDER BY id DESC LIMIT 100", kind);
   return sql.all<MarketLot>("SELECT * FROM market_lots WHERE status='open' AND moderation_status='approved' ORDER BY id DESC LIMIT 100");
 }
 
@@ -69,36 +71,43 @@ export async function applyToMarketLot(sql: Sql, input: {lotId: number; applican
 }
 
 /**
- * Одобрение заявки: деньги заказчика уходят в казну одним атомарным batch.
+ * Одобрение заявки: деньги ПОКУПАТЕЛЯ уходят в казну одним атомарным batch.
+ * Роли зеркальны kind лота: want — автор=заказчик, откликнувшийся=исполнитель;
+ * offer — автор=исполнитель, откликнувшийся=заказчик (эскроу замораживается
+ * у откликнувшегося). Дальнейший цикл (доставка/приёмка/спор) определяется
+ * только buyer_id/seller_id заказа и от kind не зависит.
  * Баланс проверяется до batch (дружественный отказ), а гонку закрывает триггер
  * balances_no_negative: дебет без охранителей падает и откатывает весь batch.
  * Двойное одобрение исключает UNIQUE op_id в ledger — повторный batch падает целиком.
  */
 export async function approveMarketApplication(sql: Sql, input: {applicationId: number; authorId: number; feePercent: number; ts: number}) {
-  const app = (await sql.all<{lot_id: number; applicant_id: number; status: string; author_id: number; price: number; lot_status: string; lot_moderation: string}>("SELECT a.lot_id,a.applicant_id,a.status,l.author_id,l.price,l.status AS lot_status,l.moderation_status AS lot_moderation FROM market_applications a JOIN market_lots l ON l.id=a.lot_id WHERE a.id=?", input.applicationId))[0];
+  const app = (await sql.all<{lot_id: number; applicant_id: number; status: string; author_id: number; price: number; lot_status: string; lot_moderation: string; lot_kind: "offer" | "want"}>("SELECT a.lot_id,a.applicant_id,a.status,l.author_id,l.price,l.status AS lot_status,l.moderation_status AS lot_moderation,l.kind AS lot_kind FROM market_applications a JOIN market_lots l ON l.id=a.lot_id WHERE a.id=?", input.applicationId))[0];
   if (!app) return {ok: false as const, reason: "Заявка не найдена"};
-  if (app.author_id !== input.authorId) return {ok: false as const, reason: "Разрешить выполнение может только заказчик"};
+  if (app.author_id !== input.authorId) return {ok: false as const, reason: "Разрешить выполнение может только автор объявления"};
   if (app.status !== "pending") return {ok: false as const, reason: "Заявка уже рассмотрена"};
   if (app.lot_status !== "open" || app.lot_moderation !== "approved") return {ok: false as const, reason: "Задание уже закрыто"};
   if (!Number.isInteger(input.feePercent) || input.feePercent < 0 || input.feePercent > 100) throw new DomainError("Некорректная комиссия рынка");
   const treasury = (await sql.all<{id: number}>("SELECT id FROM accounts WHERE kind='treasury'"))[0]?.id;
   if (!treasury) throw new DomainError("Счёт казны не найден");
-  const balance = (await sql.all<{balance: number}>("SELECT balance FROM balances WHERE account_id=?", app.author_id))[0]?.balance ?? 0;
+  // want: платит автор (заказчик). offer: платит откликнувшийся (заказчик).
+  const buyerId = app.lot_kind === "offer" ? app.applicant_id : app.author_id;
+  const sellerId = app.lot_kind === "offer" ? app.author_id : app.applicant_id;
+  const balance = (await sql.all<{balance: number}>("SELECT balance FROM balances WHERE account_id=?", buyerId))[0]?.balance ?? 0;
   if (balance < app.price) return {ok: false as const, reason: "Недостаточно витов для резервирования под заказ"};
   const fee = Math.ceil(app.price * input.feePercent / 100);
   // Порядок batch: заявка → заказ → закрытие лота → деньги. Заказ вставляется
-  // ПОКА лот ещё открыт — так guard-триггеры миграции 0007 работают: вставка
-  // held-заказа без одобренной заявки или при закрытом лоте (гонка с reject/
-  // closeMarketLot) прерывает ВЕСЬ batch, а второй активный заказ на лот
-  // запрещён уникальным индексом (F-034).
+  // ПОКА лот ещё открыт — так guard-триггеры миграций 0007/0008 работают: вставка
+  // held-заказа без одобренной заявки (для offer — у buyer, для want — у seller)
+  // или при закрытом лоте (гонка с reject/closeMarketLot) прерывает ВЕСЬ batch,
+  // а второй активный заказ на лот запрещён уникальным индексом (F-034).
   let rs;
   try {
     rs = await sql.batch([
       {sql: "UPDATE market_applications SET status='approved',reviewed_at=? WHERE id=? AND status='pending'", params: [input.ts, input.applicationId]},
-      {sql: "INSERT INTO market_orders(lot_id,buyer_id,seller_id,amount,fee,status,created_at,updated_at) VALUES(?,?,?,?,?,'held',?,?)", params: [app.lot_id, app.author_id, app.applicant_id, app.price, fee, input.ts, input.ts]},
+      {sql: "INSERT INTO market_orders(lot_id,buyer_id,seller_id,amount,fee,status,created_at,updated_at) VALUES(?,?,?,?,?,'held',?,?)", params: [app.lot_id, buyerId, sellerId, app.price, fee, input.ts, input.ts]},
       {sql: "UPDATE market_lots SET status='closed' WHERE id=? AND status='open' AND moderation_status='approved'", params: [app.lot_id]},
-      {sql: "INSERT INTO ledger(ts,kind,from_id,to_id,amount,reason,ref,actor_id,op_id) VALUES(?,'purchase',?,?,?,'заморозка рынка',?,?,?)", params: [input.ts, app.author_id, treasury, app.price, `market:application:${input.applicationId}`, app.author_id, `market:hold:${input.applicationId}`]},
-      {sql: "UPDATE balances SET balance=balance-?,updated_at=? WHERE account_id=?", params: [app.price, input.ts, app.author_id]},
+      {sql: "INSERT INTO ledger(ts,kind,from_id,to_id,amount,reason,ref,actor_id,op_id) VALUES(?,'purchase',?,?,?,'заморозка рынка',?,?,?)", params: [input.ts, buyerId, treasury, app.price, `market:application:${input.applicationId}`, buyerId, `market:hold:${input.applicationId}`]},
+      {sql: "UPDATE balances SET balance=balance-?,updated_at=? WHERE account_id=?", params: [app.price, input.ts, buyerId]},
       {sql: "UPDATE balances SET balance=balance+?,updated_at=? WHERE account_id=?", params: [app.price, input.ts, treasury]},
     ]);
   } catch (e) {
@@ -111,9 +120,9 @@ export async function approveMarketApplication(sql: Sql, input: {applicationId: 
     return {ok: false as const, reason: "Заявка уже рассмотрена или задание закрыто"};
   }
   if (rs[0]?.changes !== 1) return {ok: false as const, reason: "Заявка уже рассмотрена"};
-  const orderId = (await sql.all<{id: number}>("SELECT id FROM market_orders WHERE lot_id=? AND buyer_id=? AND seller_id=? ORDER BY id DESC LIMIT 1", app.lot_id, app.author_id, app.applicant_id))[0]?.id;
+  const orderId = (await sql.all<{id: number}>("SELECT id FROM market_orders WHERE lot_id=? AND buyer_id=? AND seller_id=? ORDER BY id DESC LIMIT 1", app.lot_id, buyerId, sellerId))[0]?.id;
   if (!orderId) throw new DomainError("Заказ удержания не найден");
-  await auditRich(sql, input.ts, app.author_id, "market_order_hold", orderId, `amount=${app.price} fee=${fee}`, { application_id: input.applicationId, amount: app.price, fee, buyer_id: app.author_id, seller_id: app.applicant_id });
+  await auditRich(sql, input.ts, app.author_id, "market_order_hold", orderId, `amount=${app.price} fee=${fee}`, { application_id: input.applicationId, amount: app.price, fee, buyer_id: buyerId, seller_id: sellerId });
   return {ok: true as const, orderId, fee};
 }
 
