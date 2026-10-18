@@ -1,9 +1,10 @@
 import { Hono, type Context } from "hono";
 import type { AccountRow, Sql } from "../types";
 import { DomainError } from "../types";
-import type { FlagStore } from "../flags";
-import { allFlags, isModuleOn, setFlag } from "../flags";
+import type { FlagStore, FlagName } from "../flags";
+import { MODULES, allFlags, isModuleOn, setFlag } from "../flags";
 import type { Settings } from "../settings";
+import { listSettableKeys, setSetting } from "../settings";
 import { nowSec } from "../time";
 import { verifyInitData } from "../auth/initdata";
 import { assertActive, assertModerator, assertOwner, canRepair } from "../domain/roles";
@@ -16,7 +17,7 @@ import { getProfile, rateSchool } from "../domain/profiles";
 import { createMarketLot, listMarketLots, moderateMarketLot, applyToMarketLot, approveMarketApplication, deliverMarketOrder, confirmMarketOrder, disputeMarketOrder, rateOrder, addMarketMessage, resolveMarketDispute } from "../domain/market";
 import { checkTransferRate, registerTransfer } from "../ratelimit";
 import { audit } from "../audit";
-import QRCode from "qrcode";
+import qr from "qr-image";
 import { telegramCreditNotifier, telegramAdminNotifier } from "../notifications";
 
 export interface ApiDeps {
@@ -25,6 +26,10 @@ export interface ApiDeps {
   settings: Settings;
   rand: () => number;
   botToken: string;
+  /** Имя бота этого контура (BOT_USERNAME из wrangler vars) — deep-link QR (F-007). */
+  botUsername?: string;
+  /** Короткий git-sha деплоя (BUILD_VERSION из CI) — для /api/health (F-009). */
+  buildVersion?: string;
 }
 
 interface Ctx {
@@ -41,13 +46,28 @@ type Inner = (c: Ctx, body: Record<string, unknown>, params: Record<string, stri
 
 const caps = (s: Settings) => ({ capMonth: s.capMonth, capDay: s.capDay, capSeason: s.capSeason });
 
+/** Денежные и админ-роуты требуют свежую initData (F-004: replay-окно 1 час). */
+const FRESH_SEC = 3600;
+
+/** Целочисленный :id из пути — NaN в bind ронял запрос в 500 (F-006). */
+function intParam(v: string | undefined): number {
+  const n = Number(v);
+  if (!Number.isInteger(n) || n <= 0) throw new DomainError("Некорректный идентификатор", 404);
+  return n;
+}
+
+/** Экранирование метасимволов LIKE (S5-F07): % _ \ ищутся буквально. */
+function likeEscape(s: string): string {
+  return s.replace(/[\\%_]/g, (m) => `\\${m}`);
+}
+
 export function buildApi(deps: ApiDeps): Hono {
   const app = new Hono();
 
-  async function auth(c: Context): Promise<{ ok: true; acc: AccountRow } | { ok: false; status: 401 | 403; message: string }> {
+  async function auth(c: Context, maxAgeSec?: number): Promise<{ ok: true; acc: AccountRow } | { ok: false; status: 401 | 403; message: string }> {
     const raw = c.req.header("X-Init-Data") ?? "";
     if (!raw) return { ok: false, status: 401, message: "Нет initData" };
-    const v = await verifyInitData(raw, deps.botToken, nowSec());
+    const v = await verifyInitData(raw, deps.botToken, nowSec(), maxAgeSec);
     if (!v.ok) return { ok: false, status: 401, message: v.reason };
     const acc = await findByTgId(deps.sql, v.data.user.id);
     if (!acc || acc.deleted_at !== null) return { ok: false, status: 403, message: "Участник не зарегистрирован или удалён" };
@@ -62,9 +82,9 @@ export function buildApi(deps: ApiDeps): Hono {
     }
   }
 
-  function wrap(requireOwnerModerator: boolean, handler: Inner): Handler {
+  function wrap(requireOwnerModerator: boolean, handler: Inner, opts?: { maxAgeSec?: number }): Handler {
     return async (c) => {
-      const a = await auth(c);
+      const a = await auth(c, opts?.maxAgeSec);
       if (!a.ok) return c.json({ error: a.message }, a.status);
       if (requireOwnerModerator) {
         try {
@@ -85,17 +105,24 @@ export function buildApi(deps: ApiDeps): Hono {
         const out = await handler(ctx, body, c.req.param(), c.req.query());
         return c.json(out);
       } catch (e) {
-        if (e instanceof DomainError) return c.json({ error: e.message }, e.status as 400 | 403);
+        if (e instanceof DomainError) return c.json({ error: e.message }, (e.status ?? 400) as 400);
         if (/insufficient funds/.test(String((e as Error).message ?? e))) return c.json({ error: "Недостаточно витов" }, 400);
         throw e;
       }
     };
   }
 
-  const withUser = (h: Inner): Handler => wrap(false, h);
-  const withAdmin = (h: Inner): Handler => wrap(true, h);
+  const withUser = (h: Inner, opts?: { maxAgeSec?: number }): Handler => wrap(false, h, opts);
+  const withAdmin = (h: Inner, opts?: { maxAgeSec?: number }): Handler => wrap(true, h, opts);
 
-  app.get("/api/health", (c) => c.json({ ok: true, ts: nowSec() }));
+  /** Рубильник рынка (F-022): пользовательские операции рынка останавливаются флагом. */
+  async function assertMarketOn(flags: FlagStore): Promise<void> {
+    if (!(await isModuleOn(flags, "market"))) throw new DomainError("Рынок временно отключён: идут технические работы");
+  }
+
+  // F-009: health отдаёт версию деплоя и состояние флагов — диагностика инцидента
+  // без bundle-маркеров (RUNBOOK).
+  app.get("/api/health", async (c) => c.json({ ok: true, ts: nowSec(), version: deps.buildVersion || "dev", flags: await allFlags(deps.flags) }));
 
   app.get("/api/flags", async (c) => {
     const a = await auth(c);
@@ -108,13 +135,13 @@ export function buildApi(deps: ApiDeps): Hono {
     balance: await balanceOf(sql, acc.id),
   })));
 
-  app.get("/api/profiles/:id", withUser(async ({ sql }, _body, params) => getProfile(sql, Number(params.id))));
+  app.get("/api/profiles/:id", withUser(async ({ sql }, _body, params) => getProfile(sql, intParam(params.id))));
 
   app.post("/api/profiles/:id/school-rating", withUser(async ({ sql, acc, ts }, body, params) => {
-    const result = await rateSchool(sql, { raterId: acc.id, targetId: Number(params.id), score: Number(body.score), comment: typeof body.comment === "string" ? body.comment : null, ts });
+    const result = await rateSchool(sql, { raterId: acc.id, targetId: intParam(params.id), score: Number(body.score), comment: typeof body.comment === "string" ? body.comment : null, ts });
     if (!result.ok) throw new DomainError(result.reason);
     return result;
-  }));
+  }, { maxAgeSec: FRESH_SEC }));
 
   app.get("/api/history", withUser(async ({ sql, acc }) => ({ items: await history(sql, acc.id, 50) })));
 
@@ -136,41 +163,65 @@ export function buildApi(deps: ApiDeps): Hono {
     if (!Number.isInteger(amount) || amount < settings.transferMin) throw new DomainError(`сумма — целое не меньше ${settings.transferMin}`);
     const rate = await checkTransferRate(flags, settings, acc.id, target.id, ts);
     if (!rate.ok) throw new DomainError(rate.reason);
-    const opId = `api:tr:${acc.id}:${target.id}:${amount}:${ts}:${Math.floor(Math.random() * 1e9)}`;
+    const opId = `api:tr:${acc.id}:${target.id}:${amount}:${ts}:${Math.floor(deps.rand() * 1e9)}`;
     await transfer(sql, { fromId: acc.id, toId: target.id, amount }, opId, ts, telegramCreditNotifier(sql, deps.botToken));
     await registerTransfer(flags, settings, acc.id, target.id, ts);
     return { ok: true, balance: await balanceOf(sql, acc.id) };
-  }));
+  }, { maxAgeSec: FRESH_SEC }));
 
   app.post("/api/promo", withUser(async ({ sql, flags, settings, acc, ts }, body) => {
     if (!(await isModuleOn(flags, "promo"))) throw new DomainError("Активация кодов временно отключена");
     const code = String(body.code ?? "");
-    const r = await activateCode(sql, { ...caps(settings), qrOldPercent: settings.qrOldPercent, qrUsesPerAccount: settings.qrUsesPerAccount, qrNewUserHours: settings.qrNewUserHours }, { code, accountId: acc.id, accountCreatedAt: acc.created_at, opId: `api:promo:${acc.id}:${code}:${ts}` }, ts, telegramCreditNotifier(sql, deps.botToken));
+    const r = await activateCode(sql, { ...caps(settings), qrOldPercent: settings.qrOldPercent, qrUsesPerAccount: settings.qrUsesPerAccount, qrNewUserHours: settings.qrNewUserHours }, { code, accountId: acc.id, accountCreatedAt: acc.created_at, opId: `api:promo:${acc.id}:${code}:${ts}:${Math.floor(deps.rand() * 1e9)}` }, ts, telegramCreditNotifier(sql, deps.botToken));
     if (!r.ok) throw new DomainError(r.reason);
     return { ok: true, amount: r.amount };
+  }, { maxAgeSec: FRESH_SEC }));
+
+  app.post("/api/market/lots/:id/apply", withUser(async ({ sql, flags, acc, ts }, _body, params) => {
+    await assertMarketOn(flags);
+    return applyToMarketLot(sql, { lotId: intParam(params.id), applicantId: acc.id, ts });
+  }, { maxAgeSec: FRESH_SEC }));
+
+  app.post("/api/market/applications/:id/approve", withUser(async ({ sql, flags, acc, ts, settings }, _body, params) => {
+    await assertMarketOn(flags);
+    return approveMarketApplication(sql, { applicationId: intParam(params.id), authorId: acc.id, feePercent: settings.marketFeePercent, ts });
+  }, { maxAgeSec: FRESH_SEC }));
+
+  app.post("/api/market/orders/:id/deliver", withUser(async ({ sql, flags, acc, ts }, body, params) => {
+    await assertMarketOn(flags);
+    return deliverMarketOrder(sql, { orderId: intParam(params.id), sellerId: acc.id, proofFileId: typeof body.proof_file_id === "string" ? body.proof_file_id : null, ts });
+  }, { maxAgeSec: FRESH_SEC }));
+
+  app.post("/api/market/orders/:id/rate", withUser(async ({ sql, flags, acc, ts }, body, params) => {
+    await assertMarketOn(flags);
+    return rateOrder(sql, { orderId: intParam(params.id), raterId: acc.id, score: Number(body.score), comment: typeof body.comment === "string" ? body.comment : null, ts });
   }));
 
-  app.post("/api/market/lots/:id/apply", withUser(async ({ sql, acc, ts }, _body, params) => applyToMarketLot(sql, { lotId: Number(params.id), applicantId: acc.id, ts })));
+  app.post("/api/market/lots/:id/messages", withUser(async ({ sql, flags, acc, ts }, body, params) => {
+    await assertMarketOn(flags);
+    return addMarketMessage(sql, { lotId: intParam(params.id), orderId: body.order_id == null ? null : Number(body.order_id), senderId: acc.id, kind: String(body.kind ?? "text") as "text"|"photo"|"video", body: typeof body.body === "string" ? body.body : null, fileId: typeof body.file_id === "string" ? body.file_id : null, ts });
+  }));
 
-  app.post("/api/market/applications/:id/approve", withUser(async ({ sql, acc, ts, settings }, _body, params) => approveMarketApplication(sql, { applicationId: Number(params.id), authorId: acc.id, feePercent: settings.marketFeePercent, ts })));
+  app.post("/api/market/orders/:id/confirm", withUser(async ({ sql, flags, acc, ts }, _body, params) => {
+    await assertMarketOn(flags);
+    return confirmMarketOrder(sql, { orderId: intParam(params.id), buyerId: acc.id, ts });
+  }, { maxAgeSec: FRESH_SEC }));
 
-  app.post("/api/market/orders/:id/deliver", withUser(async ({ sql, acc, ts }, body, params) => deliverMarketOrder(sql, { orderId: Number(params.id), sellerId: acc.id, proofFileId: typeof body.proof_file_id === "string" ? body.proof_file_id : null, ts })));
-
-  app.post("/api/market/orders/:id/rate", withUser(async ({ sql, acc, ts }, body, params) => rateOrder(sql, { orderId: Number(params.id), raterId: acc.id, score: Number(body.score), comment: typeof body.comment === "string" ? body.comment : null, ts })));
-
-  app.post("/api/market/lots/:id/messages", withUser(async ({ sql, acc, ts }, body, params) => addMarketMessage(sql, { lotId: Number(params.id), orderId: body.order_id == null ? null : Number(body.order_id), senderId: acc.id, kind: String(body.kind ?? "text") as "text"|"photo"|"video", body: typeof body.body === "string" ? body.body : null, fileId: typeof body.file_id === "string" ? body.file_id : null, ts })));
-
-  app.post("/api/market/orders/:id/confirm", withUser(async ({ sql, acc, ts }, _body, params) => confirmMarketOrder(sql, { orderId: Number(params.id), buyerId: acc.id, ts })));
-
-  app.post("/api/market/orders/:id/dispute", withUser(async ({ sql, acc, ts }, body, params) => disputeMarketOrder(sql, { orderId: Number(params.id), accountId: acc.id, reason: String(body.reason ?? ""), ts })));
+  app.post("/api/market/orders/:id/dispute", withUser(async ({ sql, flags, acc, ts }, body, params) => {
+    await assertMarketOn(flags);
+    return disputeMarketOrder(sql, { orderId: intParam(params.id), accountId: acc.id, reason: String(body.reason ?? ""), ts });
+  }, { maxAgeSec: FRESH_SEC }));
 
   app.get("/api/market/lots", withUser(async ({ sql }) => ({ items: await listMarketLots(sql) })));
 
-  app.post("/api/market/lots", withUser(async ({ sql, acc, ts }, body) => {
+  app.post("/api/market/lots", withUser(async ({ sql, flags, acc, ts }, body) => {
+    await assertMarketOn(flags);
     const lot = await createMarketLot(sql, { authorId: acc.id, title: String(body.title ?? ""), description: String(body.description ?? ""), price: Number(body.price), proofRequired: body.proof_required === true, ts });
     return { ok: true, id: lot.id, moderation_status: lot.moderation_status };
-  }));
+  }, { maxAgeSec: FRESH_SEC }));
 
+  // Админ-роуты рынка флагом market не гейтятся: модерация обязана работать
+  // и при рубильнике (остановка касается пользовательских операций).
   app.get("/api/admin/market/applications", withAdmin(async ({ sql }) => ({ items: await sql.all("SELECT a.*, l.title, l.price, p.login AS applicant_login, p.nick AS applicant_nick FROM market_applications a JOIN market_lots l ON l.id=a.lot_id JOIN accounts p ON p.id=a.applicant_id WHERE a.status='pending' ORDER BY a.id LIMIT 100") })));
 
   app.get("/api/admin/market/disputes", withAdmin(async ({ sql }) => ({ items: await sql.all("SELECT o.*, l.title FROM market_orders o JOIN market_lots l ON l.id=o.lot_id WHERE o.status='disputed' ORDER BY o.id LIMIT 100") })));
@@ -178,30 +229,33 @@ export function buildApi(deps: ApiDeps): Hono {
   app.post("/api/admin/market/orders/:id/resolve", withAdmin(async ({ sql, acc, ts }, body, params) => {
     const winner = body.winner === "seller" || body.winner === "buyer" ? body.winner : null;
     if (!winner) throw new DomainError("winner должен быть buyer или seller");
-    const result = await resolveMarketDispute(sql, {orderId: Number(params.id), moderatorId: acc.id, winner, ts});
+    const result = await resolveMarketDispute(sql, {orderId: intParam(params.id), moderatorId: acc.id, winner, ts});
     if (!result.ok) throw new DomainError(result.reason);
     return result;
-  }));
+  }, { maxAgeSec: FRESH_SEC }));
 
   app.get("/api/admin/market/lots", withAdmin(async ({ sql }) => ({ items: await sql.all("SELECT * FROM market_lots WHERE moderation_status = 'pending' ORDER BY id LIMIT 100") })));
 
   app.post("/api/admin/market/lots/:id/moderate", withAdmin(async ({ sql, acc, ts }, body, params) => {
-    const result = await moderateMarketLot(sql, { lotId: Number(params.id), moderatorId: acc.id, approve: body.approve === true, reason: typeof body.reason === "string" ? body.reason : null, ts });
+    const result = await moderateMarketLot(sql, { lotId: intParam(params.id), moderatorId: acc.id, approve: body.approve === true, reason: typeof body.reason === "string" ? body.reason : null, ts });
     if (!result.ok) throw new DomainError(result.reason);
     return result;
-  }));
+  }, { maxAgeSec: FRESH_SEC }));
 
   app.get("/api/tasks", withUser(async ({ sql, ts }) => ({ items: await listOpenTasks(sql, ts) })));
 
   app.post("/api/tasks/:id/submit", withUser(async ({ sql, acc, ts }, body, params) => {
     if (!(await isModuleOn(deps.flags, "tasks"))) throw new DomainError("Модуль заданий отключён");
-    const r = await submitTask(sql, { taskId: Number(params.id), accountId: acc.id, proofFileId: (body.proof_file_id as string) ?? null, comment: (body.comment as string) ?? null }, ts);
+    const r = await submitTask(sql, { taskId: intParam(params.id), accountId: acc.id, proofFileId: (body.proof_file_id as string) ?? null, comment: (body.comment as string) ?? null }, ts);
     if (!r.ok) throw new DomainError(r.reason);
     return { ok: true, submission_id: r.submissionId };
-  }));
+  }, { maxAgeSec: FRESH_SEC }));
 
   app.post("/api/reports", withUser(async ({ sql, acc, ts }, body) => {
     if (!(await isModuleOn(deps.flags, "reports"))) throw new DomainError("Приём обращений временно отключён");
+    // S5-F08: лимит жалоб на аккаунт (через D1, не KV — см. F-003 про счётчики KV).
+    const recent = await sql.all<{ n: number }>("SELECT COUNT(*) AS n FROM reports WHERE account_id = ? AND created_at > ?", acc.id, ts - 3600);
+    if ((recent[0]?.n ?? 0) >= 5) throw new DomainError("Слишком много обращений за час, попробуйте позже");
     const rep = await createReport(sql, { accountId: acc.id, tag: String(body.tag ?? ""), text: (body.text as string) ?? null, refKind: (body.ref_kind as string) ?? null, refId: body.ref_id != null ? Number(body.ref_id) : null }, ts);
     await telegramAdminNotifier(sql, deps.botToken, deps.settings.adminChatId, `Новая жалоба ${rep.tag} #${rep.number}`);
     return { ok: true, number: rep.number };
@@ -211,29 +265,34 @@ export function buildApi(deps: ApiDeps): Hono {
 
   // --- админка ---
 
-  app.get("/api/admin/reports", withAdmin(async ({ sql }, body, params, query) => ({ items: await listReports(sql, query.status ?? null) })));
+  app.get("/api/admin/reports", withAdmin(async ({ sql }, _body, _params, query) => ({
+    // S5-F13: page/pageSize проброшены из query (раньше всегда первые 10).
+    items: await listReports(sql, query.status ?? null, query.tag ?? null, Math.max(0, Number(query.page ?? 0) || 0), Math.min(Math.max(1, Number(query.pageSize ?? 10) || 10), 100)),
+  })));
 
   app.post("/api/admin/reports/:id/answer", withAdmin(async ({ sql, acc, ts }, body, params) => {
-    const rep = await answerReport(sql, { reportId: Number(params.id), answer: String(body.answer ?? ""), byId: acc.id }, ts);
+    const rep = await answerReport(sql, { reportId: intParam(params.id), answer: String(body.answer ?? ""), byId: acc.id }, ts);
     return { ok: true, status: rep.status, number: rep.number };
-  }));
+  }, { maxAgeSec: FRESH_SEC }));
 
   app.get("/api/admin/submissions", withAdmin(async ({ sql }) => ({ items: await pendingSubmissions(sql) })));
 
   app.post("/api/admin/submissions/:id/review", withAdmin(async ({ sql, acc, ts }, body, params) => {
-    const r = await reviewSubmission(sql, caps(deps.settings), { submissionId: Number(params.id), approve: body.approve === true, rejectReason: (body.reject_reason as string) ?? null, reviewerId: acc.id, opId: `api:rv:${acc.id}:${params.id}:${ts}` }, ts);
+    const r = await reviewSubmission(sql, caps(deps.settings), { submissionId: intParam(params.id), approve: body.approve === true, rejectReason: (body.reject_reason as string) ?? null, reviewerId: acc.id, opId: `api:rv:${acc.id}:${params.id}:${ts}` }, ts);
     if (!r.ok) throw new DomainError(r.reason);
     return { ok: true };
-  }));
+  }, { maxAgeSec: FRESH_SEC }));
 
   app.get("/api/admin/task-rewards", withAdmin(async ({ sql }) => ({ items: await pendingTaskRewards(sql) })));
 
   app.post("/api/admin/task-rewards/:id/grant", withAdmin(async ({ sql, acc, ts, settings }, _body, params) => {
     assertOwner(acc);
-    const r = await grantApprovedTaskReward(sql, caps(settings), { submissionId: Number(params.id), ownerId: acc.id, opId: `task-reward:${params.id}:${acc.id}` }, ts);
+    // F-031: канонический op_id живёт в домене — бот и API больше не могут
+    // провести одну награду дважды.
+    const r = await grantApprovedTaskReward(sql, caps(settings), { submissionId: intParam(params.id), ownerId: acc.id }, ts);
     if (!r.ok) throw new DomainError(r.reason);
     return { ok: true, account_id: r.accountId, amount: r.amount };
-  }));
+  }, { maxAgeSec: FRESH_SEC }));
 
   app.post("/api/admin/tasks", withAdmin(async ({ sql, acc, ts, settings }, body) => {
     if (!(await isModuleOn(deps.flags, "tasks"))) throw new DomainError("Модуль заданий отключён");
@@ -249,9 +308,10 @@ export function buildApi(deps: ApiDeps): Hono {
       createdBy: acc.id,
     }, ts);
     return { ok: true, id: t.id };
-  }));
+  }, { maxAgeSec: FRESH_SEC }));
 
-  app.get("/api/admin/codes", withAdmin(async ({ sql, acc }, body, params, query) => ({ items: await listCodes(sql, query.all === "true" ? null : acc.id) })));
+  // S5-F16: ?all=true (plaintext всех кодов) — только владелец; admin видит свои.
+  app.get("/api/admin/codes", withAdmin(async ({ sql, acc }, _body, _params, query) => ({ items: await listCodes(sql, query.all === "true" && acc.role === "owner" ? null : acc.id) })));
 
   app.post("/api/admin/codes", withAdmin(async ({ sql, acc, ts, rand }, body) => {
     if (acc.role !== "owner" && acc.role !== "admin") throw new DomainError("Недостаточно прав: генерация кодов доступна владельцу и администратору", 403);
@@ -264,43 +324,55 @@ export function buildApi(deps: ApiDeps): Hono {
       label: (body.label as string) ?? null,
       createdBy: acc.id,
     }, ts);
-    const link = row.kind === "qr" ? `https://t.me/ViTuCoin_bot?start=${row.code}` : null;
-    return { ok: true, code: row.code, link, qr_svg: row.kind === "qr" ? await QRCode.toString(link!, { type: "svg" }) : null };
-  }));
+    // F-007: имя бота берётся из конфига контура (BOT_USERNAME), а не хардкодом —
+    // QR тест-контура больше не ведёт в прод-бота.
+    const botUsername = deps.botUsername || "ViTuCoin_bot";
+    const link = row.kind === "qr" ? `https://t.me/${botUsername}?start=${row.code}` : null;
+    return { ok: true, code: row.code, link, qr_svg: row.kind === "qr" ? String(qr.imageSync(link!, { type: "svg" })) : null };
+  }, { maxAgeSec: FRESH_SEC }));
 
-  app.get("/api/admin/codes/:id/activations", withAdmin(async ({ sql }, body, params) => ({ items: await codeActivations(sql, Number(params.id)) })));
+  app.get("/api/admin/codes/:id/activations", withAdmin(async ({ sql }, _body, params) => ({ items: await codeActivations(sql, intParam(params.id)) })));
 
-  app.delete("/api/admin/codes/:id", withAdmin(async ({ sql, acc, ts }, body, params) => {
-    const r = await deleteCode(sql, { codeId: Number(params.id), actorId: acc.id }, ts);
+  app.delete("/api/admin/codes/:id", withAdmin(async ({ sql, acc, ts }, _body, params) => {
+    // F-021: владельца кода проверяет домен (created_by || owner).
+    const r = await deleteCode(sql, { codeId: intParam(params.id), actorId: acc.id }, ts);
     if (!r.ok) throw new DomainError(r.reason);
     return { ok: true, burned: r.burned };
-  }));
+  }, { maxAgeSec: FRESH_SEC }));
 
   app.post("/api/admin/flags", withAdmin(async (ctx, body) => {
     const name = String(body.module ?? "");
+    // S5-F10: whitelist вместо `name as never` — неизвестный модуль больше не
+    // создаёт мусорный flag-ключ.
+    if (name !== "readonly" && !(MODULES as readonly string[]).includes(name)) throw new DomainError("Неизвестный модуль");
     const on = body.on === true;
     if (name === "readonly") {
       if (!canRepair(ctx.acc)) throw new DomainError("Рубильник доступен владельцу и дежурному");
     } else if (ctx.acc.role !== "owner") {
       throw new DomainError("Модулями управляет только владелец");
     }
-    await setFlag(ctx.flags, name as never, on, ctx.settings.repairTimeoutMinutes);
-    await audit(ctx.sql, ctx.ts, ctx.acc.id, on ? "repair_on" : "repair_off", null, `flag=${name}`);
+    await setFlag(ctx.flags, name as FlagName, on, ctx.settings.repairTimeoutMinutes);
+    // S5-F10: action в аудите отражает фактическое действие, а не всегда repair.
+    const action = name === "readonly" ? (on ? "repair_on" : "repair_off") : (on ? "module_disable" : "module_enable");
+    await audit(ctx.sql, ctx.ts, ctx.acc.id, action, null, `flag=${name}`);
     return { ok: true };
-  }));
+  }, { maxAgeSec: FRESH_SEC }));
 
-  app.get("/api/admin/search", withAdmin(async ({ sql, acc, ts }, body, params, query) => {
+  app.get("/api/admin/search", withAdmin(async ({ sql, acc, ts }, _body, _params, query) => {
     const q = (query.q ?? "").trim();
     if (!q) return { items: [] };
     const byLogin = await findByLogin(sql, q);
-    const rows = byLogin ? [byLogin] : await sql.all<AccountRow>("SELECT * FROM accounts WHERE nick LIKE ? AND deleted_at IS NULL LIMIT 20", `%${q}%`);
+    // S5-F07: метасимволы LIKE экранируются — запрос «%» больше не отдаёт всех.
+    const rows = byLogin ? [byLogin] : await sql.all<AccountRow>("SELECT * FROM accounts WHERE nick LIKE ? ESCAPE '\\' AND deleted_at IS NULL LIMIT 20", `%${likeEscape(q)}%`);
     await audit(sql, ts, acc.id, "search", null, `q=${q} hits=${rows.length}`);
     return { items: rows.map((r) => ({ id: r.id, login: r.login, nick: r.nick, role: r.role })) };
   }));
 
   app.get("/api/admin/stats", withAdmin(async ({ sql, acc }) => {
     assertOwner(acc);
-    const emitted = (await sql.all<{ t: number }>("SELECT COALESCE(SUM(amount),0) AS t FROM ledger WHERE kind IN ('accrual','bonus')"))[0]!.t;
+    // S4-F09: «Выпущено витов» читается из season_counter — той же величины,
+    // что учитывает capSeason; test_grant и legacy-тестовые не расходятся.
+    const emitted = (await sql.all<{ t: number }>("SELECT COALESCE(total, 0) AS t FROM season_counter WHERE id = 1"))[0]!.t;
     const burned = (await sql.all<{ t: number }>("SELECT COALESCE(SUM(amount),0) AS t FROM ledger WHERE kind = 'burn'"))[0]!.t;
     const users = (await sql.all<{ n: number }>("SELECT COUNT(*) AS n FROM accounts WHERE kind = 'user' AND deleted_at IS NULL"))[0]!.n;
     return { emitted, burned, users };
@@ -314,6 +386,20 @@ export function buildApi(deps: ApiDeps): Hono {
     return { ok: diffs.length === 0, diffs };
   }));
 
+  /** F-011: настройки экономики меняются без деплоя — owner-only, whitelist, аудит. */
+  app.get("/api/admin/settings", withAdmin(async ({ acc }) => {
+    assertOwner(acc);
+    return { settings: deps.settings, settable: listSettableKeys() };
+  }));
+
+  app.post("/api/admin/settings", withAdmin(async ({ sql, acc, ts }, body) => {
+    assertOwner(acc);
+    const key = String(body.key ?? "");
+    await setSetting(sql, key, body.value, acc.id, ts);
+    await audit(sql, ts, acc.id, "setting_change", null, `${key}=${JSON.stringify(body.value)}`);
+    return { ok: true };
+  }, { maxAgeSec: FRESH_SEC }));
+
   app.post("/api/admin/grant", withAdmin(async ({ sql, acc, ts, settings }, body) => {
     assertOwner(acc);
     const target = await findByLogin(sql, String(body.login ?? ""));
@@ -321,20 +407,21 @@ export function buildApi(deps: ApiDeps): Hono {
     const amount = Number(body.amount);
     const reason = String(body.reason ?? "");
     if (!Number.isInteger(amount) || amount <= 0 || !reason) throw new DomainError("Нужны целая положительная сумма и причина");
-    const r = await accrue(sql, caps(settings), { toId: target.id, amount, kind: "accrual", reason, ref: null, actorId: acc.id, opId: `api:grant:${acc.id}:${target.id}:${amount}:${ts}` }, ts);
+    // S5-F17: энтропия в op_id — два гранта в одну секунду больше не дают UNIQUE-500.
+    const r = await accrue(sql, caps(settings), { toId: target.id, amount, kind: "accrual", reason, ref: null, actorId: acc.id, opId: `api:grant:${acc.id}:${target.id}:${amount}:${ts}:${Math.floor(deps.rand() * 1e9)}` }, ts);
     if (!r.ok) throw new DomainError(r.reason);
     return { ok: true };
-  }));
+  }, { maxAgeSec: FRESH_SEC }));
 
   app.post("/api/admin/correct", withAdmin(async ({ sql, acc, ts, settings }, body) => {
     assertOwner(acc);
     const target = await findByLogin(sql, String(body.login ?? ""));
     if (!target) throw new DomainError("Участник не найден");
     const amount = Number(body.amount);
-    const r = await correct(sql, caps(settings), { accountId: target.id, amount, reason: String(body.reason ?? ""), actorId: acc.id, opId: `api:corr:${acc.id}:${target.id}:${ts}` }, ts, amount > 0 ? telegramCreditNotifier(sql, deps.botToken) : undefined);
+    const r = await correct(sql, caps(settings), { accountId: target.id, amount, reason: String(body.reason ?? ""), actorId: acc.id, opId: `api:corr:${acc.id}:${target.id}:${ts}:${Math.floor(deps.rand() * 1e9)}` }, ts, amount > 0 ? telegramCreditNotifier(sql, deps.botToken) : undefined);
     if (!r.ok) throw new DomainError(r.reason);
     return { ok: true };
-  }));
+  }, { maxAgeSec: FRESH_SEC }));
 
   return app;
 }

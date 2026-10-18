@@ -1,12 +1,6 @@
 import type { AccountRow, Sql } from "../types";
 import { DomainError } from "../types";
 
-export type Role = "owner" | "admin" | "user";
-
-export function isOwner(acc: AccountRow): boolean {
-  return acc.role === "owner";
-}
-
 export function isModerator(acc: AccountRow): boolean {
   return acc.role === "owner" || acc.role === "admin";
 }
@@ -34,8 +28,4 @@ export function assertActive(acc: AccountRow | null): AccountRow {
   if (!acc) throw new DomainError("Участник не найден", 403);
   if (acc.deleted_at !== null) throw new DomainError("Участник удалён", 403);
   return acc;
-}
-
-export async function adminsList(sql: Sql): Promise<AccountRow[]> {
-  return sql.all<AccountRow>("SELECT * FROM accounts WHERE role IN ('owner','admin') AND deleted_at IS NULL ORDER BY id");
 }

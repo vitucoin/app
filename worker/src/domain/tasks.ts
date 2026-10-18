@@ -46,6 +46,12 @@ export async function createTask(
 ): Promise<TaskRow> {
   if (input.title.trim().length === 0) throw new DomainError("Название задания обязательно");
   if (input.title.length > 200) throw new DomainError("Название задания слишком длинное");
+  // S5-F06: значения вне whitelist до валидации цены долетали до CHECK-ограничения
+  // БД и роняли запрос в 500. Проверяем явно — DomainError → 400 с понятной причиной.
+  const CATEGORIES: TaskRow["category"][] = ["small", "medium", "large"];
+  const PROOFS: TaskRow["proof"][] = ["none", "optional", "required"];
+  if (!CATEGORIES.includes(input.category)) throw new DomainError("Неизвестная категория задания");
+  if (!PROOFS.includes(input.proof)) throw new DomainError("Неизвестный режим подтверждения");
   const [lo, hi] = ranges[input.category];
   if (!Number.isInteger(input.price) || input.price < lo || input.price > hi) {
     throw new DomainError(`Цена задания категории «${input.category}» должна быть в диапазоне ${lo}–${hi} витов`);
@@ -165,22 +171,32 @@ export async function reviewSubmission(
     return { ok: true };
   }
 
-  const results = await sql.batch([
-    {
-      sql: `UPDATE task_submissions SET status = 'approved', reviewed_by = ?, reviewed_at = ?
-            WHERE id = ? AND status = 'pending'
-              AND EXISTS (SELECT 1 FROM tasks WHERE id = ? AND status = 'open' AND (slots IS NULL OR taken_count < slots))`,
-      params: [input.reviewerId, ts, input.submissionId, sub.task_id],
-    },
-    {
-      sql: `UPDATE tasks SET taken_count = taken_count + 1,
-                   status = CASE WHEN slots IS NOT NULL AND taken_count + 1 >= slots THEN 'closed' ELSE status END
-            WHERE id = ? AND status = 'open' AND (slots IS NULL OR taken_count < slots)`,
-      params: [sub.task_id],
-    },
-    { sql: "INSERT INTO task_reward_queue (submission_id, status, created_at) VALUES (?, 'pending', ?)", params: [input.submissionId, ts] },
-    { sql: "INSERT INTO audit_log (ts, actor_id, action, target_id, detail, detail_json) VALUES (?, ?, 'review', ?, ?, ?)", params: [ts, input.reviewerId, input.submissionId, `approved task=${task.id} price=${task.price}; reward queued`, JSON.stringify({ submission_id: input.submissionId, task_id: task.id, price: task.price, approve: true })] },
-  ]);
+  // F-032: guard-триггеры БД (миграция 0007) прерывают весь batch, если отклик
+  // не одобрен или очередь уже содержит этот submission_id. Исключение batch =
+  // проигранная гонка/повтор, а не фантомный commit (урок AGENTS.md §33).
+  let results;
+  try {
+    results = await sql.batch([
+      {
+        sql: `UPDATE task_submissions SET status = 'approved', reviewed_by = ?, reviewed_at = ?
+              WHERE id = ? AND status = 'pending'
+                AND EXISTS (SELECT 1 FROM tasks WHERE id = ? AND status = 'open' AND (slots IS NULL OR taken_count < slots))`,
+        params: [input.reviewerId, ts, input.submissionId, sub.task_id],
+      },
+      {
+        sql: `UPDATE tasks SET taken_count = taken_count + 1,
+                     status = CASE WHEN slots IS NOT NULL AND taken_count + 1 >= slots THEN 'closed' ELSE status END
+              WHERE id = ? AND status = 'open' AND (slots IS NULL OR taken_count < slots)`,
+        params: [sub.task_id],
+      },
+      { sql: "INSERT INTO task_reward_queue (submission_id, status, created_at) VALUES (?, 'pending', ?)", params: [input.submissionId, ts] },
+      { sql: "INSERT INTO audit_log (ts, actor_id, action, target_id, detail, detail_json) VALUES (?, ?, 'review', ?, ?, ?)", params: [ts, input.reviewerId, input.submissionId, `approved task=${task.id} price=${task.price}; reward queued`, JSON.stringify({ submission_id: input.submissionId, task_id: task.id, price: task.price, approve: true })] },
+    ]);
+  } catch {
+    // Сработал триггер (отклик не одобрен в этой транзакции, дубль очереди,
+    // UNIQUE op_id) — batch откатился целиком, денег и очередей нет.
+    return { ok: false, reason: "Отклик уже разобран или места закончились" };
+  }
   if (results[0]?.changes !== 1 || results[1]?.changes !== 1) return { ok: false, reason: "Отклик уже разобран или места закончились" };
   return { ok: true };
 }
@@ -206,28 +222,41 @@ export async function pendingTaskRewards(sql: Sql): Promise<Array<TaskRewardQueu
 export async function grantApprovedTaskReward(
   sql: Sql,
   opts: AccrualOpts,
-  input: { submissionId: number; ownerId: number; opId: string },
+  input: { submissionId: number; ownerId: number },
   ts: number,
 ): Promise<{ ok: true; accountId: number; amount: number } | { ok: false; reason: string }> {
   const owners = await sql.all<{ role: string }>("SELECT role FROM accounts WHERE id = ? AND deleted_at IS NULL", input.ownerId);
   if (owners[0]?.role !== "owner") throw new DomainError("Начисление за задание доступно только владельцу", 403);
-  const rows = await sql.all<{ status: string; account_id: number; price: number; task_id: number; title: string }>(
-    `SELECT q.status, s.account_id, t.price, t.id AS task_id, t.title
+  // F-032: награда платится только за ОДОБРЕННЫЙ отклик — JOIN-проверка статуса,
+  // сиротская строка очереди (если бы появилась) не проходит.
+  const rows = await sql.all<{ status: string; sub_status: string; account_id: number; price: number; task_id: number; title: string }>(
+    `SELECT q.status, s.status AS sub_status, s.account_id, t.price, t.id AS task_id, t.title
      FROM task_reward_queue q JOIN task_submissions s ON s.id = q.submission_id JOIN tasks t ON t.id = s.task_id
      WHERE q.submission_id = ?`, input.submissionId,
   );
   const reward = rows[0];
   if (!reward) return { ok: false, reason: "Начисление не найдено" };
+  if (reward.sub_status !== "approved") return { ok: false, reason: "Отклик не одобрен — начисление невозможно" };
   if (reward.status !== "pending") return { ok: false, reason: "Начисление уже проведено" };
   // Награда за одобренное задание выплачивается всегда: капы ограничивают эмиссию
-  // по кодам, но не обещанную награду за выполненную работу.
+  // по кодам, но не обещанную награду за выполненную работу. Счётчики суточных/
+  // месячных лимитов она тоже не занимает (F-036, решение владельца 18.10).
 
-  const results = await sql.batch([
-    { sql: "UPDATE task_reward_queue SET status = 'granted', granted_at = ?, granted_by = ? WHERE submission_id = ? AND status = 'pending'", params: [ts, input.ownerId, input.submissionId] },
-    ...accrueStmts({ toId: reward.account_id, amount: reward.price, kind: "accrual", reason: `задание «${reward.title}»`, ref: `task:${reward.task_id}:submission:${input.submissionId}`, actorId: input.ownerId, opId: input.opId }, ts),
-    { sql: "INSERT INTO audit_log (ts, actor_id, action, target_id, detail, detail_json) VALUES (?, ?, 'task_reward_grant', ?, ?, ?)", params: [ts, input.ownerId, reward.account_id, `submission=${input.submissionId} task=${reward.task_id} amount=${reward.price}`, JSON.stringify({ submission_id: input.submissionId, task_id: reward.task_id, amount: reward.price, account_id: reward.account_id })] },
-  ]);
-  return results[0]?.changes === 1 ? { ok: true, accountId: reward.account_id, amount: reward.price } : { ok: false, reason: "Начисление уже проведено" };
+  // F-031: канонический op_id без поверхности вызова и без актора — бот и API
+  // больше не могут провести одну награду дважды (UNIQUE op_id + триггер 0007
+  // прерывают второй batch целиком, фантомного commit нет).
+  const opId = `task-reward:submission:${input.submissionId}`;
+  try {
+    const results = await sql.batch([
+      { sql: "UPDATE task_reward_queue SET status = 'granted', granted_at = ?, granted_by = ? WHERE submission_id = ? AND status = 'pending'", params: [ts, input.ownerId, input.submissionId] },
+      ...accrueStmts({ toId: reward.account_id, amount: reward.price, kind: "accrual", reason: `задание «${reward.title}»`, ref: `task:${reward.task_id}:submission:${input.submissionId}`, actorId: input.ownerId, opId, countCaps: false }, ts),
+      { sql: "INSERT INTO audit_log (ts, actor_id, action, target_id, detail, detail_json) VALUES (?, ?, 'task_reward_grant', ?, ?, ?)", params: [ts, input.ownerId, reward.account_id, `submission=${input.submissionId} task=${reward.task_id} amount=${reward.price}`, JSON.stringify({ submission_id: input.submissionId, task_id: reward.task_id, amount: reward.price, account_id: reward.account_id })] },
+    ]);
+    return results[0]?.changes === 1 ? { ok: true, accountId: reward.account_id, amount: reward.price } : { ok: false, reason: "Начисление уже проведено" };
+  } catch {
+    // Дубль op_id или сработал guard-триггер — batch откатился целиком.
+    return { ok: false, reason: "Начисление уже проведено" };
+  }
 }
 
 export async function pendingSubmissions(sql: Sql): Promise<Array<SubmissionRow & { title: string; price: number }>> {

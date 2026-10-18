@@ -33,18 +33,22 @@ async function hmacSha256Bytes(key: string, data: string): Promise<Uint8Array> {
   return new Uint8Array(sig);
 }
 
-export function sha256Hex(data: string): Promise<string> {
-  return crypto.subtle.digest("SHA-256", enc.encode(data)).then((d) => [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join(""));
-}
-
-/** Разбор строки initData (URL query) в объект. */
-export function parseInitData(raw: string): Record<string, string> {
+/**
+ * Разбор строки initData (URL query) в объект.
+ * Битый percent-encoding (обрывок UTF-8, "%zz") — это входные данные, а не сбой:
+ * возвращаем null вместо URIError, чтобы воркер отвечал 401, а не 500.
+ */
+export function parseInitData(raw: string): Record<string, string> | null {
   const out: Record<string, string> = {};
-  for (const pair of raw.split("&")) {
-    if (!pair) continue;
-    const i = pair.indexOf("=");
-    if (i < 0) continue;
-    out[decodeURIComponent(pair.slice(0, i))] = decodeURIComponent(pair.slice(i + 1).replace(/\+/g, " "));
+  try {
+    for (const pair of raw.split("&")) {
+      if (!pair) continue;
+      const i = pair.indexOf("=");
+      if (i < 0) continue;
+      out[decodeURIComponent(pair.slice(0, i))] = decodeURIComponent(pair.slice(i + 1).replace(/\+/g, " "));
+    }
+  } catch {
+    return null;
   }
   return out;
 }
@@ -53,6 +57,7 @@ export type VerifyResult = { ok: true; data: InitData } | { ok: false; reason: s
 
 export async function verifyInitData(raw: string, botToken: string, nowSec: number, maxAgeSec = 86400): Promise<VerifyResult> {
   const params = parseInitData(raw);
+  if (params === null) return { ok: false, reason: "Битый initData" };
   const hash = params.hash;
   if (!hash) return { ok: false, reason: "Нет подписи" };
 

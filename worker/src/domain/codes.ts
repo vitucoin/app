@@ -30,6 +30,9 @@ export interface CreateCodeInput {
 export async function createCode(sql: Sql, rand: () => number, input: CreateCodeInput, ts: number): Promise<CodeRow> {
   if (!Number.isInteger(input.value) || input.value <= 0) throw new DomainError("Значение кода — целое положительное число");
   if (!Number.isInteger(input.maxActivations) || input.maxActivations <= 0) throw new DomainError("Число активаций — целое положительное");
+  // S5-F05: hours из API раньше не валидировался — NaN давал expires_at=NaN
+  // и битый код. Предел 8760 ч = год.
+  if (!Number.isInteger(input.hours) || input.hours < 1 || input.hours > 8760) throw new DomainError("Срок действия — целое число часов от 1 до 8760");
   for (let attempt = 0; attempt < 20; attempt++) {
     const code = generateCode(rand);
     const r = await sql.run(
@@ -132,24 +135,31 @@ export async function activateCode(
   }
 
   // Активация и начисление — один batch: при сбое вставки активации начисление откатывается.
-  await sql.batch([
-    {
-      sql: "INSERT INTO code_activations (code_id, account_id, amount, is_new_user, ts) VALUES (?, ?, ?, ?, ?)",
-      params: [row.id, input.accountId, amount, isNewUser ? 1 : 0, ts],
-    },
-    ...accrueStmts(
+  try {
+    await sql.batch([
       {
-        toId: input.accountId,
-        amount,
-        kind: row.kind === "qr" ? "bonus" : "accrual",
-        reason: `код ${row.code}${row.label ? ` (${row.label})` : ""}`,
-        ref: `code:${row.id}`,
-        actorId: input.accountId,
-        opId: input.opId,
+        sql: "INSERT INTO code_activations (code_id, account_id, amount, is_new_user, ts) VALUES (?, ?, ?, ?, ?)",
+        params: [row.id, input.accountId, amount, isNewUser ? 1 : 0, ts],
       },
-      ts,
-    ),
-  ]);
+      ...accrueStmts(
+        {
+          toId: input.accountId,
+          amount,
+          kind: row.kind === "qr" ? "bonus" : "accrual",
+          reason: `код ${row.code}${row.label ? ` (${row.label})` : ""}`,
+          ref: `code:${row.id}`,
+          actorId: input.accountId,
+          opId: input.opId,
+        },
+        ts,
+      ),
+    ]);
+  } catch (e) {
+    // Batch откатился (UNIQUE op_id при повторе, дубль активации в гонке) —
+    // резерв слота обязан вернуться, иначе used_count утекает навсегда (F-038).
+    await rollback();
+    return { ok: false, reason: "Не удалось активировать код, попробуйте ещё раз" };
+  }
   if (notify) await notify({ accountId: input.accountId, amount, reason: `код ${row.code}${row.label ? ` (${row.label})` : ""}` });
   return { ok: true, amount, isNewUser };
 }
@@ -167,6 +177,8 @@ export async function codeActivations(sql: Sql, codeId: number): Promise<Array<{
  * Удаление кода: деактивация плюс сжигание НЕиспользованных активаций
  * компенсирующей записью журнала. Журнал неизменяем, поэтому уже выданные
  * виты не трогаем — сгорает только то, что ещё никто не активировал.
+ * Удалить код может его создатель или владелец (F-021: admin не может
+ * сжигать чужие коды через API — бот всегда фильтровал, API нет).
  */
 export async function deleteCode(
   sql: Sql,
@@ -177,6 +189,10 @@ export async function deleteCode(
   const row = rows[0];
   if (!row) return { ok: false, reason: "Код не найден" };
   if (!row.active) return { ok: false, reason: "Код уже удалён" };
+  if (row.created_by !== input.actorId) {
+    const actor = await sql.all<{ role: string }>("SELECT role FROM accounts WHERE id = ? AND deleted_at IS NULL", input.actorId);
+    if (actor[0]?.role !== "owner") return { ok: false, reason: "Удалить код может только его создатель или владелец" };
+  }
   const unused = Math.max(0, row.max_activations - row.used_count);
   const burned = unused * row.value;
   const stmts: Stmt[] = [

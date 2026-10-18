@@ -1,4 +1,5 @@
 import type { Sql } from "../types";
+import { DomainError } from "../types";
 import { audit } from "../audit";
 
 export interface Reputation { average: number | null; count: number }
@@ -17,7 +18,7 @@ export async function getProfile(sql: Sql, accountId: number): Promise<Profile> 
   const rows = await sql.all<{ id:number; login:string|null; nick:string|null; tg_username:string|null; role:string }>(
     "SELECT id, login, nick, tg_username, role FROM accounts WHERE id = ? AND deleted_at IS NULL", accountId,
   );
-  if (!rows[0]) throw new Error("Участник не найден");
+  if (!rows[0]) throw new DomainError("Участник не найден", 404);
   const school = await sql.all<{ average:number|null; count:number }>(
     "SELECT AVG(score) AS average, COUNT(*) AS count FROM school_ratings WHERE target_id = ?", accountId,
   );

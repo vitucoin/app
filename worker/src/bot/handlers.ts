@@ -5,7 +5,8 @@ import type { FlagStore, WizardState, WizardStore } from "../flags";
 import { MODULES, d1WizardStore, dualWizardStore, kvWizardStore, memWizardStore } from "../flags";
 import { allFlags, isModuleOn, setFlag } from "../flags";
 import type { Settings } from "../settings";
-import { nowSec } from "../time";
+import { listSettableKeys, setSetting } from "../settings";
+import { fmtTs, nowSec } from "../time";
 import { audit } from "../audit";
 import {
   assertActive,
@@ -58,6 +59,9 @@ export interface Deps {
 const caps = (s: Settings) => ({ capMonth: s.capMonth, capDay: s.capDay, capSeason: s.capSeason });
 
 const fmt = fmtAmount;
+
+/** F-022: единый текст рубильника рынка — пользовательские денежные операции рынка останавливаются. */
+const MARKET_OFF_TEXT = "Рынок временно отключён: идут технические работы";
 
 /** Категория задания выбирается автоматически по цене: диапазоны берутся из настроек. */
 function categoryForPrice(price: number, s: Settings): "small" | "medium" | "large" | null {
@@ -148,7 +152,15 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     const from = ctx.from;
     if (!from) return;
     const ts = nowSec();
-    const acc = await ensureUser(deps, from.id, from.first_name ?? null, from.username ?? null);
+    // S1-F04: DomainError при закрытой регистрации раньше уходил в bot.catch —
+    // новичок видел молчание. Теперь причина показывается прямо.
+    let acc: AccountRow;
+    try {
+      acc = await ensureUser(deps, from.id, from.first_name ?? null, from.username ?? null);
+    } catch (e) {
+      if (e instanceof DomainError) return void (await ctx.reply(e.message));
+      throw e;
+    }
     const startParam = ctx.match?.toString().trim();
     let codeLine = "";
     if (startParam && (await isModuleOn(flags, "promo"))) {
@@ -598,6 +610,8 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
   bot.callbackQuery(/^market_apply:(\d+)$/, async (ctx) => {
     const applicant = await findByTgId(sql, ctx.from.id);
     if (!applicant) return ctx.answerCallbackQuery("Сначала /start");
+    // F-022: рубильник рынка останавливает пользовательские операции.
+    if (!(await isModuleOn(flags, "market"))) return ctx.answerCallbackQuery(MARKET_OFF_TEXT);
     const lotId = Number(ctx.match[1]);
     const result = await applyToMarketLot(sql, { lotId, applicantId: applicant.id, ts: nowSec() });
     if (!result.ok) return ctx.answerCallbackQuery(result.reason);
@@ -615,6 +629,8 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
   bot.on(["message:photo", "message:video"], async (ctx) => {
     const from = ctx.from; if (!from) return;
     const state = await wizGet(from.id); if (!state || state.kind !== "market_delivery") return;
+    // F-022: доставка работы — денежная операция рынка, рубильник её останавливает.
+    if (!(await isModuleOn(flags, "market"))) return ctx.reply(MARKET_OFF_TEXT);
     const acc = await findByTgId(sql, from.id); if (!acc) return;
     const fileId = "photo" in ctx.message ? ctx.message.photo?.at(-1)?.file_id : "video" in ctx.message ? ctx.message.video.file_id : null;
     const orderId = Number(state.data.orderId);
@@ -806,6 +822,8 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
 
   bot.callbackQuery(/^market_deliver:(\d+)$/, async (ctx) => {
     const acc = await findByTgId(sql, ctx.from.id); if (!acc) return ctx.answerCallbackQuery("Сначала /start");
+    // F-022: рубильник рынка.
+    if (!(await isModuleOn(flags, "market"))) return ctx.answerCallbackQuery(MARKET_OFF_TEXT);
     const orderId = Number(ctx.match[1]);
     const order = (await sql.all<{ seller_id: number; status: string; proof_required: number }>(
       "SELECT o.seller_id, o.status, l.proof_required FROM market_orders o JOIN market_lots l ON l.id = o.lot_id WHERE o.id = ?", orderId,
@@ -823,6 +841,8 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
 
   bot.callbackQuery(/^market_confirm:(\d+)(?:@(.+))?$/, async (ctx) => {
     const acc = await findByTgId(sql, ctx.from.id); if (!acc) return ctx.answerCallbackQuery("Сначала /start");
+    // F-022: приёмка работы двигает эскроу — рубильник останавливает.
+    if (!(await isModuleOn(flags, "market"))) return ctx.answerCallbackQuery(MARKET_OFF_TEXT);
     const orderId = Number(ctx.match[1]);
     const source = parseSource(ctx.match[2]);
     const result = await confirmMarketOrder(sql, { orderId, buyerId: acc.id, ts: nowSec() });
@@ -835,6 +855,8 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
 
   bot.callbackQuery(/^market_dispute_wiz:(\d+)$/, async (ctx) => {
     const acc = await findByTgId(sql, ctx.from.id); if (!acc) return ctx.answerCallbackQuery("Сначала /start");
+    // F-022: рубильник рынка — спор открывает пользователь.
+    if (!(await isModuleOn(flags, "market"))) return ctx.answerCallbackQuery(MARKET_OFF_TEXT);
     const orderId = Number(ctx.match[1]);
     const order = (await sql.all<{ buyer_id: number; seller_id: number; status: string }>("SELECT buyer_id, seller_id, status FROM market_orders WHERE id = ?", orderId))[0];
     if (!order || (order.buyer_id !== acc.id && order.seller_id !== acc.id)) return ctx.answerCallbackQuery("Нет доступа к заказу");
@@ -853,6 +875,8 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
 
   bot.callbackQuery(/^market_allow:(\d+)(?:@(.+))?$/, async (ctx) => {
     const acc = await findByTgId(sql, ctx.from.id); if (!acc) return ctx.answerCallbackQuery("Сначала /start");
+    // F-022: одобрение заявки резервирует эскроу заказчика — рубильник останавливает.
+    if (!(await isModuleOn(flags, "market"))) return ctx.answerCallbackQuery(MARKET_OFF_TEXT);
     const source = parseSource(ctx.match[2]);
     const result = await approveMarketApplication(sql, { applicationId: Number(ctx.match[1]), authorId: acc.id, feePercent: settings.marketFeePercent, ts: nowSec() });
     if (!result.ok) return ctx.answerCallbackQuery(result.reason);
@@ -864,6 +888,8 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
 
   bot.callbackQuery(/^market_reject:(\d+)(?:@(.+))?$/, async (ctx) => {
     const acc = await findByTgId(sql, ctx.from.id); if (!acc) return ctx.answerCallbackQuery("Сначала /start");
+    // F-022: отклонение заявки — пользовательская операция рынка.
+    if (!(await isModuleOn(flags, "market"))) return ctx.answerCallbackQuery(MARKET_OFF_TEXT);
     const appId = Number(ctx.match[1]);
     const rows = await sql.all("SELECT id FROM market_applications WHERE id = ? AND status = 'pending'", appId);
     if (!rows.length) return ctx.answerCallbackQuery("Заявка уже рассмотрена или не найдена");
@@ -891,6 +917,8 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
   bot.command("market_new", async (ctx) => {
     const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
     if (!acc) return ctx.reply("Сначала отправьте /start, чтобы зарегистрироваться.");
+    // F-022: создание лота при выключенном рынке не запускаем.
+    if (!(await isModuleOn(flags, "market"))) return ctx.reply(MARKET_OFF_TEXT);
     await wizPut(ctx.from!.id, { kind: "market_new", step: 0, data: {} });
     await ctx.reply("Создадим задание на рынке. Шаг 1 из 4: напишите название — коротко, что нужно сделать.");
   });
@@ -1198,6 +1226,8 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
   bot.callbackQuery(/^lot_message:(\d+)$/, async (ctx) => {
     const acc = await findByTgId(sql, ctx.from.id); if (!acc) return ctx.answerCallbackQuery("Сначала /start");
     try { assertModerator(acc); } catch (e) { return ctx.answerCallbackQuery((e as Error).message); }
+    // F-022: рубильник рынка — переписка по объявлениям тоже остановлена.
+    if (!(await isModuleOn(flags, "market"))) return ctx.answerCallbackQuery(MARKET_OFF_TEXT);
     await wizPut(ctx.from.id, { kind: "lot_message", step: 0, data: { lotId: ctx.match[1]! } });
     await ctx.answerCallbackQuery();
     await ctx.reply("Напишите сообщение автору задания одним сообщением. Он получит его от бота.");
@@ -1217,28 +1247,46 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     await replyOrRefresh(ctx, source, approve ? "Объявление опубликовано" : "Объявление отклонено");
   });
 
-  bot.callbackQuery(/^market_prof:(.+)$/, async (ctx) => {
-    const acc = await findByTgId(sql, ctx.from.id); if (!acc) return ctx.answerCallbackQuery("Сначала /start");
-    const user = await findByLogin(sql, ctx.match[1] ?? ""); if (!user) return ctx.answerCallbackQuery("Профиль не найден");
-    const p = await getProfile(sql, user.id);
-    await ctx.answerCallbackQuery();
-    await ctx.reply(profileText(p), { parse_mode: "HTML" });
-  });
-
   bot.command("help", async (ctx) => {
     const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
     await ctx.reply(helpText(acc?.role ?? "user", deps.testMode), { parse_mode: "HTML" });
   });
 
+  // S1-F05: удаление аккаунта — только с явным подтверждением кнопкой.
   bot.command("delme", async (ctx) => {
     const from = ctx.from;
     if (!from) return;
     const acc = await findByTgId(sql, from.id);
     if (!acc) return ctx.reply("Сначала отправьте /start, чтобы зарегистрироваться.");
+    await wizPut(from.id, { kind: "delme", step: 0, data: {} });
+    const kb = new InlineKeyboard().text("Да, удалить аккаунт", "delme_yes").row().text("Отмена", "delme_no").row();
+    await ctx.reply(
+      "Удаление аккаунта необратимо: остаток витов сгорит, логин освободится, а сам аккаунт будет обезличен. Подтвердите действие кнопкой.",
+      { reply_markup: kb },
+    );
+  });
+
+  bot.callbackQuery(/^delme_yes$/, async (ctx) => {
+    const from = ctx.from;
+    if (!from) return;
+    const st = await wizGet(from.id);
+    // Подтверждение без активного мастера /delme не выполняется: защита от старых кнопок.
+    if (!st || st.kind !== "delme") return ctx.answerCallbackQuery("Сначала отправьте /delme");
+    await wizDrop(from.id);
+    const acc = await findByTgId(sql, from.id);
+    if (!acc) { await ctx.answerCallbackQuery(); return ctx.reply("Аккаунт уже удалён."); }
+    const ts = nowSec();
     const burn = await systemAccountId(sql, "burn");
-    const burned = await deleteAccount(sql, acc.id, burn, { burnOnDelete: settings.burnOnDelete }, nowSec());
-    await audit(sql, nowSec(), acc.id, "delete_account", acc.id, `burned=${burned}`);
+    const burned = await deleteAccount(sql, acc.id, burn, { burnOnDelete: settings.burnOnDelete }, ts);
+    await audit(sql, ts, acc.id, "delete_account", acc.id, `burned=${burned}`);
+    await ctx.answerCallbackQuery();
     await ctx.reply(`Аккаунт удалён. Остаток ${fmt(burned)} сгорел. История операций системы сохранена обезличенно.`);
+  });
+
+  bot.callbackQuery(/^delme_no$/, async (ctx) => {
+    await wizDrop(ctx.from.id);
+    await ctx.answerCallbackQuery("Отменено");
+    await ctx.reply("Удаление аккаунта отменено.");
   });
 
   // --- административные ---
@@ -1291,7 +1339,9 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     const amount = Number(parts[1]);
     const reason = parts.slice(2).join(" ");
     if (!target || !Number.isInteger(amount) || amount <= 0 || !reason) return ctx.reply("Формат: /grant ЛОГИН СУММА ПРИЧИНА — начислить виты участнику.");
-    const r = await accrue(sql, caps(settings), { toId: target.id, amount, kind: "accrual", reason, ref: null, actorId: acc.id, opId: `grant:${acc.id}:${target.id}:${amount}:${nowSec()}` }, nowSec());
+    // S1-F09: энтропия в op_id — два /grant в одну секунду не должны упираться в UNIQUE.
+    const ts = nowSec();
+    const r = await accrue(sql, caps(settings), { toId: target.id, amount, kind: "accrual", reason, ref: null, actorId: acc.id, opId: `grant:${acc.id}:${target.id}:${amount}:${ts}:${Math.floor(deps.rand() * 1e9)}` }, ts);
     await ctx.reply(r.ok ? `Начислено ${fmt(amount)} участнику ${target.login}.` : `Отказ: ${r.reason}`);
   });
 
@@ -1308,8 +1358,73 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     const amount = Number(parts[1]);
     const reason = parts.slice(2).join(" ");
     if (!target || !Number.isInteger(amount) || amount === 0 || !reason) return ctx.reply("Формат: /correct ЛОГИН СУММА ПРИЧИНА. Сумма со знаком «+» — начислить, «−» — списать.");
-    const r = await correct(sql, caps(settings), { accountId: target.id, amount, reason, actorId: acc.id, opId: `corr:${acc.id}:${target.id}:${amount}:${nowSec()}` }, nowSec());
+    // S5-F17: энтропия в op_id — два /correct в одну секунду не должны упираться в UNIQUE.
+    const ts = nowSec();
+    const r = await correct(sql, caps(settings), { accountId: target.id, amount, reason, actorId: acc.id, opId: `corr:${acc.id}:${target.id}:${amount}:${ts}:${Math.floor(deps.rand() * 1e9)}` }, ts);
     await ctx.reply(r.ok ? "Корректировка применена." : `Отказ: ${r.reason}`);
+  });
+
+  // F-011: настройки владельца через чат — whitelist и валидация в setSetting.
+  bot.command("set", async (ctx) => {
+    const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
+    if (!acc) return;
+    try {
+      assertOwner(acc);
+    } catch (e) {
+      return ctx.reply((e as Error).message);
+    }
+    const raw = (ctx.match?.toString() ?? "").trim();
+    if (!raw) {
+      // Список доступных ключей с текущими значениями.
+      const lines = listSettableKeys().map((k) => `${k}: ${JSON.stringify((settings as unknown as Record<string, unknown>)[k])}`);
+      return ctx.reply(["Доступные настройки (текущие значения):", ...lines, "", "Формат: /set ключ значение"].join("\n"));
+    }
+    const parts = raw.split(/\s+/);
+    const key = parts[0] ?? "";
+    const value = parts.slice(1).join(" ");
+    if (!value) return ctx.reply("Формат: /set ключ значение. Список ключей — /set без аргументов.");
+    const ts = nowSec();
+    try {
+      await setSetting(sql, key, value, acc.id, ts);
+    } catch (e) {
+      if (e instanceof DomainError) return ctx.reply(e.message);
+      throw e;
+    }
+    // setSetting не пишет audit — фиксируем смену настройки здесь.
+    await audit(sql, ts, acc.id, "setting_change", null, `${key}=${value}`);
+    // Рантайм-копия настроек обновляется, чтобы новое значение действовало
+    // без перезапуска воркера (объект deps.settings общий на процесс):
+    // перечитываем сохранённое значение из БД, не дублируя парсинг setSetting.
+    const saved = await sql.all<{ value: string }>("SELECT value FROM settings WHERE key = ?", key);
+    if (saved[0]) {
+      try {
+        (settings as unknown as Record<string, unknown>)[key] = JSON.parse(saved[0].value);
+      } catch {
+        // битое значение не должно ронять обработчик: в БД оно прошло валидацию setSetting
+      }
+    }
+    await ctx.reply(`Настройка ${key} обновлена.`);
+  });
+
+  // F-013: последние записи журнала аудита — раньше читать audit_log из чата было нельзя.
+  bot.command("audit", async (ctx) => {
+    const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
+    if (!acc) return;
+    try {
+      assertOwner(acc);
+    } catch (e) {
+      return ctx.reply((e as Error).message);
+    }
+    const rows = await sql.all<{ ts: number; actor_id: number | null; action: string; target_id: number | null; detail: string | null }>(
+      "SELECT ts, actor_id, action, target_id, detail FROM audit_log ORDER BY id DESC LIMIT 20",
+    );
+    if (!rows.length) return ctx.reply("Журнал аудита пуст.");
+    const lines = rows.map((r) => {
+      const detail = r.detail ? escHtml(r.detail.length > 80 ? `${r.detail.slice(0, 80)}...` : r.detail) : "";
+      const target = r.target_id != null ? ` #${r.target_id}` : "";
+      return `${fmtTs(r.ts)} ${escHtml(r.action)}${target} ${detail}`.trimEnd();
+    });
+    await ctx.reply(["Последние записи аудита:", ...lines].join("\n"), { parse_mode: "HTML" });
   });
 
   bot.command("testgrant", async (ctx) => {
@@ -1318,7 +1433,8 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     const amount = Number((ctx.match?.toString() ?? "").trim());
     if (!Number.isInteger(amount) || amount <= 0) return ctx.reply("Формат: /testgrant СУММА — начислить себе виты для проверки.");
     const ts = nowSec();
-    await testGrant(sql, { toId: acc!.id, amount, actorId: acc!.id, opId: `testgrant:${acc!.id}:${amount}:${ts}` }, ts);
+    // S1-F09: та же энтропия, что в /grant — повтор в одну секунду не должен падать в UNIQUE.
+    await testGrant(sql, { toId: acc!.id, amount, actorId: acc!.id, opId: `testgrant:${acc!.id}:${amount}:${ts}:${Math.floor(deps.rand() * 1e9)}` }, ts);
     await ctx.reply(`Тестово начислено ${fmt(amount)}. Баланс: ${fmt(await balanceOf(sql, acc!.id))}`);
   });
 
@@ -1455,7 +1571,8 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     if (!acc || acc.role !== "owner") return ctx.answerCallbackQuery("Начислять может только владелец");
     const submissionId = Number(ctx.match[1]);
     const source = parseSource(ctx.match[2]);
-    const result = await grantApprovedTaskReward(sql, caps(settings), { submissionId, ownerId: acc.id, opId: `task-reward:${submissionId}:owner:${acc.id}` }, nowSec());
+    // F-031: канонический op_id строится внутри домена, опция opId убрана из контракта.
+    const result = await grantApprovedTaskReward(sql, caps(settings), { submissionId, ownerId: acc.id }, nowSec());
     if (!result.ok) return ctx.answerCallbackQuery(result.reason);
     const rows = await sql.all<{ tg_id: number | null; title: string }>("SELECT a.tg_id, t.title FROM task_submissions s JOIN accounts a ON a.id = s.account_id JOIN tasks t ON t.id = s.task_id WHERE s.id = ?", submissionId);
     await notifyTg(rows[0]?.tg_id, `За задание «${rows[0]?.title ?? ""}» начислено ${fmt(result.amount)}. Баланс: ${fmt(await balanceOf(sql, result.accountId))}`);
@@ -1505,7 +1622,9 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
   bot.command("stats", async (ctx) => {
     const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
     if (!acc || acc.role !== "owner") return ctx.reply("Недостаточно прав: это команда владельца.");
-    const emitted = (await sql.all<{ t: number }>("SELECT COALESCE(SUM(amount),0) AS t FROM ledger WHERE kind IN ('accrual','bonus')"))[0]!.t;
+    // S4-F09: «Выпущено витов» читается из season_counter — той же величины, что
+    // учитывает capSeason. Раньше SUM по ledger включал test_grant и legacy-записи.
+    const emitted = (await sql.all<{ t: number }>("SELECT COALESCE(total,0) AS t FROM season_counter WHERE id=1"))[0]!.t;
     const burned = (await sql.all<{ t: number }>("SELECT COALESCE(SUM(amount),0) AS t FROM ledger WHERE kind = 'burn'"))[0]!.t;
     const users = (await sql.all<{ n: number }>("SELECT COUNT(*) AS n FROM accounts WHERE kind = 'user' AND deleted_at IS NULL"))[0]!.n;
     const treasury = await balanceOf(sql, await systemAccountId(sql, "treasury"));
@@ -1547,6 +1666,8 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     const st = await wizGet(ctx.from.id);
     // Повторный клик после отправки на модерацию: состояние уже сброшено.
     if (!st || st.kind !== "market_new" || st.step !== 3) return ctx.answerCallbackQuery("Задание уже отправлено на проверку. Новое — /market_new");
+    // F-022: рубильник остановил рынок, пока шёл мастер — лот не создаём.
+    if (!(await isModuleOn(flags, "market"))) return ctx.answerCallbackQuery(MARKET_OFF_TEXT);
     const acc = await findByTgId(sql, ctx.from.id);
     if (!acc) return ctx.answerCallbackQuery("Сначала /start");
     await wizDrop(ctx.from.id);
@@ -1651,6 +1772,8 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     }
 
     if (st.kind === "market_new") {
+      // F-022: рынок выключили, пока шёл мастер — сбрасываем состояние.
+      if (!(await isModuleOn(flags, "market"))) { await wizDrop(from.id); return ctx.reply(MARKET_OFF_TEXT); }
       const acc = await findByTgId(sql, from.id); if (!acc) return;
       if (st.step === 0) {
         if (text.length > 200) return ctx.reply("Название слишком длинное (до 200 символов). Напишите короче.");
@@ -1671,6 +1794,8 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     }
 
     if (st.kind === "market_reject") {
+      // F-022: рубильник рынка.
+      if (!(await isModuleOn(flags, "market"))) { await wizDrop(from.id); return ctx.reply(MARKET_OFF_TEXT); }
       const acc = await findByTgId(sql, from.id); if (!acc) return;
       const applicationId = Number(st.data.applicationId);
       const reason = text === "-" ? "Заказчик отказался комментировать отказ." : text;
@@ -1684,6 +1809,8 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     }
 
     if (st.kind === "market_delivery") {
+      // F-022: рубильник рынка.
+      if (!(await isModuleOn(flags, "market"))) { await wizDrop(from.id); return ctx.reply(MARKET_OFF_TEXT); }
       const acc = await findByTgId(sql, from.id); if (!acc) return;
       const orderId = Number(st.data.orderId);
       await wizDrop(from.id);
@@ -1700,6 +1827,8 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     }
 
     if (st.kind === "market_dispute") {
+      // F-022: рубильник рынка.
+      if (!(await isModuleOn(flags, "market"))) { await wizDrop(from.id); return ctx.reply(MARKET_OFF_TEXT); }
       const acc = await findByTgId(sql, from.id); if (!acc) return;
       const orderId = Number(st.data.orderId);
       await wizDrop(from.id);
@@ -1716,12 +1845,19 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
       const admin = await findByTgId(sql, from.id);
       if (!admin) return;
       try { assertModerator(admin); } catch (e) { await wizDrop(from.id); return ctx.reply((e as Error).message); }
+      // F-022: рубильник рынка.
+      if (!(await isModuleOn(flags, "market"))) { await wizDrop(from.id); return ctx.reply(MARKET_OFF_TEXT); }
       const lotId = Number(st.data.lotId);
       await wizDrop(from.id);
       const lot = (await sql.all<{ tg_id: number | null; title: string }>("SELECT a.tg_id, l.title FROM market_lots l JOIN accounts a ON a.id = l.author_id WHERE l.id = ?", lotId))[0];
       if (!lot) return ctx.reply("Объявление не найдено.");
       await notifyTg(lot.tg_id, `Сообщение администрации по вашему заданию «${lot.title}»: ${text}`);
       return ctx.reply(`Сообщение отправлено автору задания «${lot.title}».`);
+    }
+
+    // S1-F05: подтверждение удаления аккаунта — только кнопкой, текст мастера не двигает.
+    if (st.kind === "delme") {
+      return ctx.reply("Нажмите кнопку подтверждения.");
     }
 
     if (st.kind === "report") {
@@ -1744,6 +1880,9 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     if (st.kind === "report_answer") {
       const admin = await findByTgId(sql, from.id);
       if (!admin) return;
+      // F-029: роль проверяется по свежей строке из БД, а не по состоянию на момент
+      // открытия мастера: снятый модератор не должен ответить в 15-минутном окне.
+      try { assertModerator(admin); } catch (e) { await wizDrop(from.id); return ctx.reply((e as Error).message); }
       await wizDrop(from.id);
       const rep = await answerReport(sql, { reportId: Number(st.data.reportId), answer: text, byId: admin.id }, nowSec());
       const author = (await sql.all<{ tg_id: number }>("SELECT a.tg_id FROM reports r JOIN accounts a ON a.id = r.account_id WHERE r.id = ?", rep.id))[0];

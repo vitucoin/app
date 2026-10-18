@@ -1,10 +1,18 @@
 name = "vitucoin-api"
 main = "src/index.ts"
 compatibility_date = "2026-09-01"
-# nodejs_compat нужен для qrcode.toBuffer (PNG использует zlib/Buffer, которых
-# нет в Workers по умолчанию). Без него /code new qr молча падал в workerd.
+# nodejs_compat нужен для qr-image PNG (zlib/Buffer, которых нет в Workers по
+# умолчанию): /code new qr присылает картинку. Без него он молча падал в workerd.
 compatibility_flags = ["nodejs_compat"]
 workers_dev = true
+
+[vars]
+# Имя бота контура: deep-link QR в API строится из него, а не хардкодом (F-007).
+BOT_USERNAME = "ViTuCoin_bot"
+
+# F-013: console.* воркера сохраняются и читаются в логах CF (бесплатно до лимита).
+[observability]
+enabled = true
 
 [triggers]
 crons = ["*/10 * * * *"]

@@ -3,7 +3,7 @@ import type { Env } from "./types";
 import { d1Sql } from "./types";
 import { nowSec } from "./time";
 import { loadSettings } from "./settings";
-import { kvFlagStore } from "./flags";
+import { flagExpirySec, kvFlagStore } from "./flags";
 import { secureRand } from "./logins";
 import { ensureSystemAccounts } from "./domain/accounts";
 import { registerHandlers } from "./bot/handlers";
@@ -11,16 +11,19 @@ import { buildApi } from "./api";
 import { claimUpdate } from "./domain/ops";
 import { audit } from "./audit";
 
-function makeBot(env: Env) {
+function makeBot(env: Env, sql?: ReturnType<typeof d1Sql>) {
   // TG_API_ROOT задаётся только в локальной разработке (мок api.telegram.org);
   // в проде переменная не установлена и grammy использует стандартный адрес.
   const bot = new Bot(env.BOT_TOKEN, env.TG_API_ROOT ? { client: { apiRoot: env.TG_API_ROOT } } : undefined);
   // Пользователь мог заблокировать бота или удалить чат: ошибка отправки
   // не должна ронять вебхук в 500, иначе Telegram будет повторять апдейт.
-  bot.catch((err) => {
+  // Ошибка пишется в audit_log (F-013): console.* в проде не сохраняется,
+  // а молча проглоченный сбой не диагностируется задним числом.
+  bot.catch(async (err) => {
     const e = err.error;
     const msg = e instanceof Error ? e.message : String(e).slice(0, 300);
     console.error("bot error:", msg);
+    if (sql) await audit(sql, nowSec(), null, "bot_error", null, msg.slice(0, 300));
   });
   return bot;
 }
@@ -76,6 +79,8 @@ function ownerCommands(testMode: boolean): BotCommandEntry[] {
     { command: "flags", description: "Состояние модулей" },
     { command: "flag", description: "Включить или выключить модуль" },
     { command: "repair", description: "Аварийный режим" },
+    { command: "set", description: "Изменить настройку экономики" },
+    { command: "audit", description: "Последние записи журнала аудита" },
     ...(testMode ? [{ command: "testgrant", description: "Тестовое начисление себе" }] : []),
     { command: "help", description: "Все команды" },
   ];
@@ -90,7 +95,9 @@ export default {
 
     if (url.pathname === "/api/bootstrap") {
       const key = request.headers.get("X-Admin-Key");
-      if (key !== env.ADMIN_KEY) return new Response("forbidden", { status: 403 });
+      // F-014: fail-closed — пустой/незаданный секрет не должен открывать
+      // bootstrap запросу с пустым заголовком.
+      if (!env.ADMIN_KEY || key !== env.ADMIN_KEY) return new Response("forbidden", { status: 403 });
       const ts = nowSec();
       await ensureSystemAccounts(sql, ts);
       const bot = makeBot(env);
@@ -115,7 +122,8 @@ export default {
 
     if (url.pathname === "/webhook/telegram") {
       const secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token");
-      if (secret !== env.WEBHOOK_SECRET) return new Response("unauthorized", { status: 401 });
+      // F-014: fail-closed — пустой секрет не должен приниматься за валидный.
+      if (!env.WEBHOOK_SECRET || secret !== env.WEBHOOK_SECRET) return new Response("unauthorized", { status: 401 });
 
       let updateId = 0;
       try {
@@ -128,21 +136,36 @@ export default {
         return Response.json({ ok: true, skipped: true });
       }
 
-      const bot = makeBot(env);
+      const bot = makeBot(env, sql);
       registerHandlers(bot, { sql, flags, settings, rand: secureRand(), testMode: env.TEST_MODE === "true", botToken: env.BOT_TOKEN, db: env.DB, kv: env.KV });
       // webhookCallback в grammy зовёт bot.handleUpdate напрямую, минуя bot.catch:
       // ошибка отправки (чат заблокирован и т.п.) вылетела бы в 500, и Telegram
       // повторил бы апдейт. Апдейт уже учтён в ops, поэтому отвечаем 200.
+      // Ошибка пишется в audit_log (F-016): апдейт потерян необратимо, но след
+      // остаётся — диагностика через /audit владельца и RUNBOOK.
       try {
         return await webhookCallback(bot, "cloudflare-mod")(request);
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         console.error("webhook handler error:", msg.slice(0, 300));
+        try {
+          await audit(sql, nowSec(), null, "webhook_error", updateId || null, msg.slice(0, 300));
+        } catch {
+          // запись ошибки не должна ронять ответ вебхука
+        }
         return Response.json({ ok: true, handled: false });
       }
     }
 
-    const api = buildApi({ sql, flags, settings, rand: secureRand(), botToken: env.BOT_TOKEN });
+    const api = buildApi({
+      sql,
+      flags,
+      settings,
+      rand: secureRand(),
+      botToken: env.BOT_TOKEN,
+      botUsername: env.BOT_USERNAME,
+      buildVersion: env.BUILD_VERSION,
+    });
     return api.fetch(request, env);
   },
 
@@ -151,7 +174,9 @@ export default {
     const ts = nowSec();
     const settings = await loadSettings(sql);
 
-    // Автоснятие флагов: срок лежит в значении "1|<unix>". Истёкшие снимаем и уведомляем.
+    // Автоснятие флагов: срок лежит в значении ("2|<срок>|<значение>" или legacy
+    // "1|<срок>"). Истёкшие снимаем и уведомляем. Физический TTL в KV теперь тоже
+    // ставится (F-008), но legacy-ключи и страховка от рассинхрона — за кроном.
     // Сверка целостности сюда не входит: на Free-плане крон ограничен 10 мс CPU,
     // полное сканирование журнала туда не влезает. Сверка — по запросу владельца
     // через /api/admin/integrity.
@@ -160,9 +185,8 @@ export default {
     for (const k of listed.keys) {
       const raw = await env.KV.get(k.name);
       if (raw === null) continue;
-      const i = raw.indexOf("|");
-      if (i < 0) continue;
-      if (raw.slice(0, i) === "1" && Date.now() / 1000 >= Number(raw.slice(i + 1))) {
+      const expiry = flagExpirySec(raw);
+      if (expiry !== null && Date.now() / 1000 >= expiry) {
         expired.push(k.name);
         await env.KV.delete(k.name);
       }
@@ -175,6 +199,17 @@ export default {
         console.error("notify failed:", String(e).slice(0, 200));
       }
       await audit(sql, ts, null, "flag_change", null, `auto-expired: ${expired.join(",")}`);
+    }
+
+    // F-008: чистка растущих таблиц. ops — журнал идемпотентности апдейтов,
+    // нужен только против недавних повторов; wizard_states лениво чистятся при
+    // чтении, но брошенные мастера оставались навсегда. Объёмы малы (DELETE по
+    // индексу), в бюджет 10 мс укладывается.
+    try {
+      await sql.run("DELETE FROM ops WHERE ts < ?", ts - 90 * 86400);
+      await sql.run("DELETE FROM wizard_states WHERE expires_at < ?", ts);
+    } catch (e) {
+      console.error("cron cleanup failed:", String(e).slice(0, 200));
     }
   },
 } satisfies ExportedHandler<Env>;

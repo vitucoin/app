@@ -10,8 +10,6 @@ export const dayKey = (ts: number): string => {
   return `${monthKey(ts)}-${String(d.getUTCDate()).padStart(2, "0")}`;
 };
 
-export const SEASON_PERIOD = "season";
-
 /** Человекочитаемое время операции: единый пояс Москвы, формат ДД.ММ.ГГГГ ЧЧ:ММ. */
 export function fmtTs(ts: number): string {
   return new Intl.DateTimeFormat("ru-RU", {

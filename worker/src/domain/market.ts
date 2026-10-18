@@ -19,7 +19,9 @@ export interface MarketLot {
 export async function createMarketLot(sql: Sql, input: {authorId: number; title: string; description: string; price: number; proofRequired: boolean; ts: number}): Promise<MarketLot> {
   const title = input.title.trim(), description = input.description.trim();
   if (!title || !description) throw new DomainError("Нужны название и описание задания");
-  if (!Number.isInteger(input.price) || input.price <= 0) throw new DomainError("Цена должна быть целым положительным числом");
+  // Минимум 2 вита: при цене 1 комиссия ceil(5%) = 1 и выплата исполнителю
+  // равна 0 — заказ невозможно закрыть (F-037).
+  if (!Number.isInteger(input.price) || input.price < 2) throw new DomainError("Цена должна быть целым числом не меньше 2 витов");
   const r = await sql.run("INSERT INTO market_lots (kind,title,description,price,author_id,status,created_at,moderation_status,proof_required) VALUES ('want',?,?,?,?,?,?,?,?)", title, description, input.price, input.authorId, "closed", input.ts, "pending", input.proofRequired ? 1 : 0);
   if (r.changes !== 1) throw new DomainError("Не удалось создать объявление");
   const row = (await sql.all<MarketLot>("SELECT * FROM market_lots ORDER BY id DESC LIMIT 1"))[0];
@@ -84,17 +86,30 @@ export async function approveMarketApplication(sql: Sql, input: {applicationId: 
   const balance = (await sql.all<{balance: number}>("SELECT balance FROM balances WHERE account_id=?", app.author_id))[0]?.balance ?? 0;
   if (balance < app.price) return {ok: false as const, reason: "Недостаточно витов для резервирования под заказ"};
   const fee = Math.ceil(app.price * input.feePercent / 100);
-  const rs = await sql.batch([
-    {sql: "UPDATE market_applications SET status='approved',reviewed_at=? WHERE id=? AND status='pending'", params: [input.ts, input.applicationId]},
-    {sql: "UPDATE market_lots SET status='closed' WHERE id=? AND status='open' AND moderation_status='approved'", params: [app.lot_id]},
-    {sql: "INSERT INTO market_orders(lot_id,buyer_id,seller_id,amount,fee,status,created_at,updated_at) VALUES(?,?,?,?,?,'held',?,?)", params: [app.lot_id, app.author_id, app.applicant_id, app.price, fee, input.ts, input.ts]},
-    {sql: "INSERT INTO ledger(ts,kind,from_id,to_id,amount,reason,ref,actor_id,op_id) VALUES(?,'purchase',?,?,?,'заморозка рынка',?,?,?)", params: [input.ts, app.author_id, treasury, app.price, `market:application:${input.applicationId}`, app.author_id, `market:hold:${input.applicationId}`]},
-    {sql: "UPDATE balances SET balance=balance-?,updated_at=? WHERE account_id=?", params: [app.price, input.ts, app.author_id]},
-    {sql: "UPDATE balances SET balance=balance+?,updated_at=? WHERE account_id=?", params: [app.price, input.ts, treasury]},
-  ]);
-  // Первый statement — единственный со статусным охранителем: 0 строк означает
-  // гонку по статусу заявки (деньги при этом не двигаются: повторный batch уже
-  // упал бы на UNIQUE op_id, а свежий конфликт откатывается триггером баланса).
+  // Порядок batch: заявка → заказ → закрытие лота → деньги. Заказ вставляется
+  // ПОКА лот ещё открыт — так guard-триггеры миграции 0007 работают: вставка
+  // held-заказа без одобренной заявки или при закрытом лоте (гонка с reject/
+  // closeMarketLot) прерывает ВЕСЬ batch, а второй активный заказ на лот
+  // запрещён уникальным индексом (F-034).
+  let rs;
+  try {
+    rs = await sql.batch([
+      {sql: "UPDATE market_applications SET status='approved',reviewed_at=? WHERE id=? AND status='pending'", params: [input.ts, input.applicationId]},
+      {sql: "INSERT INTO market_orders(lot_id,buyer_id,seller_id,amount,fee,status,created_at,updated_at) VALUES(?,?,?,?,?,'held',?,?)", params: [app.lot_id, app.author_id, app.applicant_id, app.price, fee, input.ts, input.ts]},
+      {sql: "UPDATE market_lots SET status='closed' WHERE id=? AND status='open' AND moderation_status='approved'", params: [app.lot_id]},
+      {sql: "INSERT INTO ledger(ts,kind,from_id,to_id,amount,reason,ref,actor_id,op_id) VALUES(?,'purchase',?,?,?,'заморозка рынка',?,?,?)", params: [input.ts, app.author_id, treasury, app.price, `market:application:${input.applicationId}`, app.author_id, `market:hold:${input.applicationId}`]},
+      {sql: "UPDATE balances SET balance=balance-?,updated_at=? WHERE account_id=?", params: [app.price, input.ts, app.author_id]},
+      {sql: "UPDATE balances SET balance=balance+?,updated_at=? WHERE account_id=?", params: [app.price, input.ts, treasury]},
+    ]);
+  } catch (e) {
+    // Нехватка средств (гонка после pre-check) — исключение наверх, как раньше.
+    if (/insufficient funds/.test(String((e as Error).message ?? e))) throw e;
+    // Сработал guard-триггер/уникальный индекс (заявка отклонена в гонке, лот
+    // закрыт, заказ уже есть) — batch откатился ЦЕЛИКОМ, деньги не двигались.
+    // Раньше здесь был фантомный commit: guard rs[0]=0 проверялся после коммита
+    // batch (F-034, урок AGENTS.md §33).
+    return {ok: false as const, reason: "Заявка уже рассмотрена или задание закрыто"};
+  }
   if (rs[0]?.changes !== 1) return {ok: false as const, reason: "Заявка уже рассмотрена"};
   const orderId = (await sql.all<{id: number}>("SELECT id FROM market_orders WHERE lot_id=? AND buyer_id=? AND seller_id=? ORDER BY id DESC LIMIT 1", app.lot_id, app.author_id, app.applicant_id))[0]?.id;
   if (!orderId) throw new DomainError("Заказ удержания не найден");
@@ -127,8 +142,11 @@ export async function deliverMarketOrder(sql: Sql, input: {orderId: number; sell
 /**
  * Подтверждение заказа: выплата из казны одним атомарным batch. Дебет казны без
  * balance-охранителя — при нехватке средств триггер balances_no_negative роняет
- * batch и он откатывается целиком (исключение 'insufficient funds' уходит вызывающему).
- * Повторную выплату исключает UNIQUE op_id в ledger.
+ * batch и он откатывает его целиком (исключение 'insufficient funds' уходит вызывающему).
+ * Двойную выплату исключают: единый op_id `market:payout:<order>` у confirm и
+ * resolve(seller) (UNIQUE ledger) и guard-триггеры статусных переходов (миграция
+ * 0007) — статусный UPDATE намеренно БЕЗ guard'а в WHERE, чтобы любая попытка
+ * закрыть уже закрытый заказ прерывала batch, а не коммитилась при changes=0 (F-033).
  */
 export async function confirmMarketOrder(sql: Sql, input: {orderId: number; buyerId: number; ts: number}) {
   const order = (await sql.all<{seller_id: number; buyer_id: number; amount: number; fee: number; status: string}>("SELECT seller_id,buyer_id,amount,fee,status FROM market_orders WHERE id=?", input.orderId))[0];
@@ -138,13 +156,27 @@ export async function confirmMarketOrder(sql: Sql, input: {orderId: number; buye
   const treasury = (await sql.all<{id: number}>("SELECT id FROM accounts WHERE kind='treasury'"))[0]?.id;
   if (!treasury) throw new DomainError("Казна не найдена");
   const payout = order.amount - order.fee;
-  const rs = await sql.batch([
-    {sql: "UPDATE market_orders SET status='released',completed_at=?,updated_at=? WHERE id=? AND status='delivered'", params: [input.ts, input.ts, input.orderId]},
-    {sql: "UPDATE balances SET balance=balance-?,updated_at=? WHERE account_id=?", params: [payout, input.ts, treasury]},
-    {sql: "UPDATE balances SET balance=balance+?,updated_at=? WHERE account_id=?", params: [payout, input.ts, order.seller_id]},
-    {sql: "INSERT INTO ledger(ts,kind,from_id,to_id,amount,reason,ref,actor_id,op_id) VALUES(?,'treasury_out',?,?,?,'выплата по заказу рынка',?,?,?)", params: [input.ts, treasury, order.seller_id, payout, `market:order:${input.orderId}`, input.buyerId, `market:payout:${input.orderId}`]},
-  ]);
-  if (rs[0]?.changes !== 1) return {ok: false as const, reason: "Заказ уже обработан"};
+  if (payout < 0) throw new DomainError("Комиссия больше суммы заказа — обратитесь к администрации");
+  try {
+    // Выплата 0 (цена 1 при комиссии 5% и т.п.): заказ закрывается без движения
+    // денег — ledger требует amount > 0 (F-037). Новые лоты с ценой < 2 не создаются.
+    const moneyStmts = payout === 0 ? [] : [
+      {sql: "UPDATE balances SET balance=balance-?,updated_at=? WHERE account_id=?", params: [payout, input.ts, treasury]},
+      {sql: "UPDATE balances SET balance=balance+?,updated_at=? WHERE account_id=?", params: [payout, input.ts, order.seller_id]},
+      {sql: "INSERT INTO ledger(ts,kind,from_id,to_id,amount,reason,ref,actor_id,op_id) VALUES(?,'treasury_out',?,?,?,'выплата по заказу рынка',?,?,?)", params: [input.ts, treasury, order.seller_id, payout, `market:order:${input.orderId}`, input.buyerId, `market:payout:${input.orderId}`]},
+    ];
+    await sql.batch([
+      {sql: "UPDATE market_orders SET status='released',completed_at=?,updated_at=? WHERE id=?", params: [input.ts, input.ts, input.orderId]},
+      ...moneyStmts,
+    ]);
+  } catch (e) {
+    // Нехватка средств в казне — исключение наверх (API отдаёт 400 «Недостаточно
+    // витов»), batch откатился целиком, заказ остаётся delivered.
+    if (/insufficient funds/.test(String((e as Error).message ?? e))) throw e;
+    // Guard-триггер (заказ уже закрыт/возвращён) или дубль op_id — гонка,
+    // деньги не двигались.
+    return {ok: false as const, reason: "Заказ уже обработан"};
+  }
   await auditRich(sql, input.ts, input.buyerId, "market_order_release", input.orderId, `payout=${payout} fee=${order.fee}`, { order_id: input.orderId, payout, fee: order.fee, seller_id: order.seller_id });
   return {ok: true as const, amount: payout};
 }
@@ -163,7 +195,11 @@ export async function disputeMarketOrder(sql: Sql, input: {orderId: number; acco
 
 /**
  * Разрешение спора: тот же атомарный паттерн, что и confirmMarketOrder.
- * Дебет казны без охранителя — нехватка средств роняет batch и откатывает его целиком.
+ * Дебит казны без охранителя — нехватка средств роняет batch и откатывает его целиком.
+ * Канонический op_id выплаты по заказу ОДИН на все пути (F-033): seller-выплата —
+ * `market:payout:<order>` (как в confirm), возврат покупателю — `market:refund:<order>`.
+ * UNIQUE ledger + guard-триггеры статусов (миграция 0007) исключают двойную выплату
+ * в гонке confirm и resolve(seller).
  */
 export async function resolveMarketDispute(sql: Sql, input: {orderId: number; moderatorId: number; winner: "buyer" | "seller"; ts: number}) {
   const order = (await sql.all<{buyer_id: number; seller_id: number; amount: number; fee: number; status: string}>("SELECT buyer_id,seller_id,amount,fee,status FROM market_orders WHERE id=?", input.orderId))[0];
@@ -172,15 +208,30 @@ export async function resolveMarketDispute(sql: Sql, input: {orderId: number; mo
   if (!treasury) throw new DomainError("Казна не найдена");
   const winnerId = input.winner === "seller" ? order.seller_id : order.buyer_id;
   const payout = input.winner === "seller" ? order.amount - order.fee : order.amount;
+  if (payout < 0) throw new DomainError("Комиссия больше суммы заказа — обратитесь к администрации");
   const status = input.winner === "seller" ? "released" : "refunded";
   const ledgerKind = input.winner === "seller" ? "treasury_out" : "refund";
-  const rs = await sql.batch([
-    {sql: "UPDATE market_orders SET status=?,completed_at=?,updated_at=? WHERE id=? AND status='disputed'", params: [status, input.ts, input.ts, input.orderId]},
-    {sql: "UPDATE balances SET balance=balance-?,updated_at=? WHERE account_id=?", params: [payout, input.ts, treasury]},
-    {sql: "UPDATE balances SET balance=balance+?,updated_at=? WHERE account_id=?", params: [payout, input.ts, winnerId]},
-    {sql: "INSERT INTO ledger(ts,kind,from_id,to_id,amount,reason,ref,actor_id,op_id) VALUES(?,?,?,?,?,'разрешение спора рынка',?,?,?)", params: [input.ts, ledgerKind, treasury, winnerId, payout, `market:dispute:${input.orderId}`, input.moderatorId, `market:dispute:${input.orderId}`]},
-  ]);
-  if (rs[0]?.changes !== 1) return {ok: false as const, reason: "Спор уже решён"};
+  const opId = input.winner === "seller" ? `market:payout:${input.orderId}` : `market:refund:${input.orderId}`;
+  try {
+    // Нулевая выплата при winner=seller (цена 1, комиссия 5%): закрываем заказ
+    // без движения денег — ledger требует amount > 0 (F-037).
+    const moneyStmts = payout === 0 ? [] : [
+      {sql: "UPDATE balances SET balance=balance-?,updated_at=? WHERE account_id=?", params: [payout, input.ts, treasury]},
+      {sql: "UPDATE balances SET balance=balance+?,updated_at=? WHERE account_id=?", params: [payout, input.ts, winnerId]},
+      {sql: "INSERT INTO ledger(ts,kind,from_id,to_id,amount,reason,ref,actor_id,op_id) VALUES(?,?,?,?,?,'разрешение спора рынка',?,?,?)", params: [input.ts, ledgerKind, treasury, winnerId, payout, `market:dispute:${input.orderId}`, input.moderatorId, opId]},
+    ];
+    await sql.batch([
+      {sql: "UPDATE market_orders SET status=?,completed_at=?,updated_at=? WHERE id=?", params: [status, input.ts, input.ts, input.orderId]},
+      ...moneyStmts,
+    ]);
+  } catch (e) {
+    // Нехватка средств в казне — исключение наверх (API отдаёт 400), заказ
+    // остаётся disputed.
+    if (/insufficient funds/.test(String((e as Error).message ?? e))) throw e;
+    // Guard-триггер (заказ уже выплачен/возвращён) или дубль op_id — гонка,
+    // batch откатился целиком.
+    return {ok: false as const, reason: "Спор уже решён"};
+  }
   await auditRich(sql, input.ts, input.moderatorId, "market_dispute_resolve", input.orderId, `winner=${input.winner} amount=${payout}`, { order_id: input.orderId, winner: input.winner, payout, status });
   return {ok: true as const, amount: payout, status};
 }

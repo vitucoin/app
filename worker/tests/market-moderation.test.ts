@@ -58,6 +58,8 @@ expect((await sql.all("SELECT status FROM market_lots WHERE id=?",lot.id))[0]).t
 });
 /**
  * Лот остаётся 'open' только если заказ не проходил через approveMarketApplication
- * (тот закрывает лот), поэтому held-заказ вставляется напрямую — состояние гонки.
+ * (тот закрывает лот) — состояние гонки. Прямая вставка held-заказа возможна
+ * только при одобренной заявке (триггер 0007, F-034), поэтому сначала одобряем
+ * заявку, затем вставляем заказ, минуя закрытие лота.
  */
-async function setup2(){const{sql,a,b}=await setup();const lot=await createMarketLot(sql,{authorId:a.id,title:"Задание",description:"Описание",price:100,proofRequired:false,ts:T0});await moderateMarketLot(sql,{lotId:lot.id,moderatorId:a.id,approve:true,reason:null,ts:T0+1});await sql.run("INSERT INTO market_orders(lot_id,buyer_id,seller_id,amount,fee,status,created_at,updated_at) VALUES(?,?,?,?,0,'held',?,?)",lot.id,a.id,b.id,100,T0+2,T0+2);return{sql,a,b,lotId:lot.id};}
+async function setup2(){const{sql,a,b}=await setup();const lot=await createMarketLot(sql,{authorId:a.id,title:"Задание",description:"Описание",price:100,proofRequired:false,ts:T0});await moderateMarketLot(sql,{lotId:lot.id,moderatorId:a.id,approve:true,reason:null,ts:T0+1});const app=await applyToMarketLot(sql,{lotId:lot.id,applicantId:b.id,ts:T0+2});if(!app.ok)throw new Error(app.reason);await sql.run("UPDATE market_applications SET status='approved' WHERE id=?",app.applicationId);await sql.run("INSERT INTO market_orders(lot_id,buyer_id,seller_id,amount,fee,status,created_at,updated_at) VALUES(?,?,?,?,0,'held',?,?)",lot.id,a.id,b.id,100,T0+2,T0+2);return{sql,a,b,lotId:lot.id};}

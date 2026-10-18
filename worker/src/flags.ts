@@ -10,7 +10,7 @@ export interface FlagStore {
 }
 
 export interface WizardState {
-  kind: "send" | "report" | "report_answer" | "task" | "task_apply" | "task_review" | "task_done" | "market_new" | "market_delivery" | "market_dispute" | "market_reject" | "market_done" | "search" | "promo" | "lot_message" | "me_name";
+  kind: "send" | "report" | "report_answer" | "task" | "task_apply" | "task_review" | "task_done" | "market_new" | "market_delivery" | "market_dispute" | "market_reject" | "market_done" | "search" | "promo" | "lot_message" | "me_name" | "delme";
   step: number;
   data: Record<string, string>;
 }
@@ -112,7 +112,8 @@ export function dualWizardStore(db: D1Database, kv: KVNamespace, now: () => numb
 }
 
 export function kvFlagStore(kv: KVNamespace, now: () => number = () => Date.now() / 1000): FlagStore {
-  // KV не поддерживает TTL записи, поэтому срок храним в значении: "1|<unix-срок>".
+  // Логический срок храним в самом значении (формат "2|<unix-срок>|<значение>"),
+  // а физический TTL задаём через expirationTtl, чтобы ключи не жили в KV вечно.
   const pack = (value: string, ttlSec?: number) => packFlag(value, ttlSec, now());
   const unpack = (raw: string): string | null => unpackFlag(raw, now());
   return {
@@ -122,7 +123,8 @@ export function kvFlagStore(kv: KVNamespace, now: () => number = () => Date.now(
       return unpack(raw);
     },
     async put(key, value, ttlSec) {
-      await kv.put(key, pack(value, ttlSec));
+      if (ttlSec) await kv.put(key, pack(value, ttlSec), { expirationTtl: Math.max(60, ttlSec) });
+      else await kv.put(key, pack(value, ttlSec));
     },
     async delete(key) {
       await kv.delete(key);
@@ -165,19 +167,53 @@ export function memFlagStore(): FlagStore {
 
 const flagKey = (name: FlagName) => `flag:${name}`;
 
-/** Значение флага в KV: "1|<unix-срок>" для включённого с TTL, "0|1" для постоянного. */
+/**
+ * Значение флага в KV: "2|<unix-срок>|<значение>" для ключа с TTL (версия 2 —
+ * значение сохраняется, в отличие от legacy-версии 1), "0|<значение>" для постоянного.
+ */
 export function packFlag(value: string, ttlSec: number | undefined, nowSec: number): string {
-  return ttlSec ? `1|${nowSec + ttlSec}` : `0|${value === "1" ? "1" : value}`;
+  return ttlSec ? `2|${nowSec + ttlSec}|${value}` : `0|${value}`;
 }
 
-/** null — флаг выключен или истёк. */
+/**
+ * null — флаг выключен или истёк.
+ * Поддерживаемые форматы:
+ * - "2|<exp>|<значение>" — текущий, значение может содержать "|";
+ * - "1|<exp>" — legacy (значение всегда "1");
+ * - "0|<значение>" — постоянный ключ;
+ * - строка без "|" — legacy, возвращается как есть.
+ */
 export function unpackFlag(raw: string, nowSec: number): string | null {
   const i = raw.indexOf("|");
   if (i < 0) return raw;
   const kind = raw.slice(0, i);
   const body = raw.slice(i + 1);
   if (kind === "1") return nowSec < Number(body) ? "1" : null;
+  if (kind === "2") {
+    const j = body.indexOf("|");
+    if (j < 0) return null; // битый формат: нет значения
+    return nowSec < Number(body.slice(0, j)) ? body.slice(j + 1) : null;
+  }
   return body;
+}
+
+/**
+ * Срок жизни упакованного значения (unix-секунды) для чистки кроном.
+ * Поддерживает формат v2 "2|<срок>|<значение>" и legacy "1|<срок>".
+ * null — ключ постоянный (0|...) или без упаковки, чистить нечего.
+ */
+export function flagExpirySec(raw: string): number | null {
+  const i = raw.indexOf("|");
+  if (i < 0) return null;
+  const kind = raw.slice(0, i);
+  const body = raw.slice(i + 1);
+  if (kind === "1") return Number(body) || null;
+  if (kind === "2") {
+    const j = body.indexOf("|");
+    if (j < 0) return null;
+    return Number(body.slice(0, j)) || null;
+  }
+  return null;
 }
 
 /** readonly выключает все модули сразу; отдельный флаг модуля выключает только его. */

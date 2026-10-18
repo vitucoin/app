@@ -1,0 +1,30 @@
+# Гейты качества на pull_request: типы и тесты запускаются ДО мерджа,
+# чтобы краснота не узнавалась после попадания в main.
+
+name: CI
+
+on:
+  pull_request:
+
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: worker
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Установка Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Зависимости воркера
+        run: npm ci --no-audit --no-fund
+
+      - name: Типы
+        run: npx tsc --noEmit
+
+      - name: Тесты
+        run: npx vitest run --dir tests

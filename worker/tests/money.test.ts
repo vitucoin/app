@@ -141,9 +141,8 @@ describe("корректировка владельца", () => {
     await ensureSystemAccounts(sql, T0);
     const acc = await register(sql, DEFAULT_SETTINGS, seededRand(23), { tgId: 3, nick: "S", tgUsername: "s" }, T0);
     // сезонный кап маленький; тестовое начисление на порядок больше —
-    // оно пишется kind='test_grant' и в сезонный счётчик не попадает
-    // месячный/суточный капы выше тестовой эмиссии: счётчики accrual_counters
-    // testGrant тоже пополняет, проверяем именно сезонный кап
+    // оно пишется kind='test_grant' и в сезонный счётчик не попадает;
+    // суточные/месячные счётчики testGrant тоже не пополняет (countCaps: false)
     const tightCaps = { ...caps, capSeason: 1000, capMonth: 2_000_000, capDay: 2_000_000 };
     await testGrant(sql, { toId: acc.id, amount: 1_000_000, actorId: acc.id, opId: "tg-big" }, T0);
 
@@ -159,32 +158,38 @@ describe("корректировка владельца", () => {
     expect(await integrityCheck(sql)).toEqual([]);
   });
 
-  it("старые тестовые bonus (reason='тестовое начисление') не блокируют сезонный кап", async () => {
-    // До миграции 0005 /testgrant писал kind='bonus' с reason='тестовое начисление'.
-    // Эти записи уже в проде; журнал неизменяем, поэтому кап фильтрует их по reason.
+  it("сезонный счётчик материализован: legacy-записи журнала его не двигают, реальная эмиссия считается", async () => {
+    // Сезонный кап читает season_counter (миграция 0007), а не сканирует ledger
+    // (F-010). Legacy-записи исключены ОДИН РАЗ при инициализации счётчика
+    // миграцией; в рантайме reason не проверяется — обход «тестовое начисление»
+    // закрыт (F-040): считается kind, и только kind.
     const sql = makeSql();
     await ensureSystemAccounts(sql, T0);
     const acc = await register(sql, DEFAULT_SETTINGS, seededRand(24), { tgId: 4, nick: "L", tgUsername: "l" }, T0);
-    // Эмулируем старую тестовую запись: kind='bonus', reason='тестовое начисление'.
+    // Прямая вставка в журнал в обход accrueStmts счётчик не двигает.
     await sql.run(
-      "INSERT INTO ledger (ts, kind, from_id, to_id, amount, reason, ref, actor_id, op_id) VALUES (?, 'bonus', NULL, ?, ?, 'тестовое начисление', NULL, ?, ?)",
-      T0, acc.id, 1_000_000, acc.id, "legacy-test-grant",
+      "INSERT INTO ledger (ts, kind, from_id, to_id, amount, reason, ref, actor_id, op_id) VALUES (?, 'bonus', NULL, ?, ?, 'код ABC12345', NULL, ?, ?)",
+      T0, acc.id, 1_000_000, acc.id, "legacy-direct-insert",
     );
     await sql.run("UPDATE balances SET balance = balance + 1000000 WHERE account_id = ?", acc.id);
 
     const tightCaps = { ...caps, capSeason: 1000, capMonth: 2_000_000, capDay: 2_000_000 };
-    // Реальное начисление проходит, несмотря на миллион тестовых bonus в журнале.
     const r = await accrue(sql, tightCaps, { toId: acc.id, amount: 10, kind: "accrual", reason: "код", ref: null, actorId: null, opId: "op-legacy" }, T0);
     expect(r).toEqual({ ok: true });
+    expect((await sql.all<{ total: number }>("SELECT total FROM season_counter WHERE id = 1"))[0]!.total).toBe(10);
 
-    // Реальный bonus (QR-код, reason='код ...') по-прежнему считается в капе.
-    await sql.run(
-      "INSERT INTO ledger (ts, kind, from_id, to_id, amount, reason, ref, actor_id, op_id) VALUES (?, 'bonus', NULL, ?, ?, 'код ABC12345', NULL, ?, ?)",
-      T0, acc.id, 900, acc.id, "real-qr-bonus",
-    );
+    // Реальная эмиссия через accrue (kind='bonus' — QR) считается в счётчике,
+    // даже если reason — произвольная строка.
+    await accrue(sql, tightCaps, { toId: acc.id, amount: 900, kind: "bonus", reason: "код ABC12345", ref: null, actorId: null, opId: "real-qr-bonus" }, T0);
     const over = await accrue(sql, tightCaps, { toId: acc.id, amount: 200, kind: "accrual", reason: "x", ref: null, actorId: null, opId: "op-over" }, T0);
     expect(over.ok).toBe(false);
     if (!over.ok) expect(over.reason).toContain("Исчерпан сезонный лимит эмиссии");
+
+    // F-040: начисление с reason='тестовое начисление' больше НЕ обходит кап —
+    // kind='bonus' считается независимо от reason.
+    const bypass = await accrue(sql, { ...caps, capSeason: 100000, capMonth: 2_000_000, capDay: 2_000_000 }, { toId: acc.id, amount: 5, kind: "bonus", reason: "тестовое начисление", ref: null, actorId: null, opId: "op-bypass" }, T0);
+    expect(bypass.ok).toBe(true);
+    expect((await sql.all<{ total: number }>("SELECT total FROM season_counter WHERE id = 1"))[0]!.total).toBe(915);
   });
 
   it("положительная и отрицательная, с записью в аудит", async () => {

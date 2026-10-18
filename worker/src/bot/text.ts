@@ -96,7 +96,7 @@ export function helpText(role: string, testMode = false): string {
     "/profile — мой профиль и репутация",
     "/report — обращение к администрации",
     "/myreports — мои обращения и ответы",
-    "/delme — удалить свой аккаунт",
+    "/delme — удалить свой аккаунт (с подтверждением кнопкой)",
   ];
   if (role === "admin" || role === "owner") {
     lines.push(
@@ -117,6 +117,8 @@ export function helpText(role: string, testMode = false): string {
       "/grant — начислить виты участнику",
       "/correct — корректировка баланса",
       "/role — назначить роль",
+      "/set — настройки системы (без аргументов — список доступных)",
+      "/audit — последние записи журнала аудита",
       "/stats — статистика системы",
       "/flags — состояние модулей",
       "/flag — включить или выключить модуль",
