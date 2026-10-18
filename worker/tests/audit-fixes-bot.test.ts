@@ -154,19 +154,25 @@ describe("аудит 18.10: правки бота", () => {
   });
 
   it("F-022: при выключенном флаге рынка создание лота и заявка блокируются, чтение работает", async () => {
-    const { sql, bot, owner, user, flags, sent, answered } = await setup();
+    const { sql, bot, owner, user, flags, sent, edited, answered } = await setup();
     const lot = await createMarketLot(sql, { authorId: user.id, title: "Сделать сайт", description: "Лендинг", price: 300, proofRequired: false, ts: T0 });
     await moderateMarketLot(sql, { lotId: lot.id, moderatorId: owner.id, approve: true, reason: null, ts: T0 + 1 });
 
     await setFlag(flags, "market", true, 30);
 
-    // Чтение /market не гейтится.
+    // /market — меню (группировка команд): чтение не гейтится.
     await bot.handleUpdate(cmd(1, user.tg_id!, "/market"));
-    expect(sent.some((m) => m.text.includes("Сделать сайт"))).toBe(true);
+    expect(JSON.stringify(sent[sent.length - 1]!.reply_markup)).toContain("market_page:0");
+    // Список объявлений по кнопке меню по-прежнему виден при выключенном рынке.
+    await bot.handleUpdate(callback(4, user.tg_id!, "market_page:0"));
+    expect(edited.some((m) => m.text.includes("Сделать сайт"))).toBe(true);
 
-    // Создание лота блокируется.
+    // Создание лота блокируется: псевдоним /market_new отвечает причиной.
     await bot.handleUpdate(cmd(2, user.tg_id!, "/market_new"));
     expect(sent[sent.length - 1]!.text).toContain("Рынок временно отключён");
+    // И кнопка выбора типа объявления в меню рынка.
+    await bot.handleUpdate(callback(5, user.tg_id!, "mn_kind:want"));
+    expect(answered[answered.length - 1]!.text).toContain("Рынок временно отключён");
 
     // Заявка блокируется.
     await bot.handleUpdate(callback(3, user.tg_id!, `market_apply:${lot.id}`));
