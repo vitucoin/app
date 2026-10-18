@@ -1669,18 +1669,48 @@ export function registerHandlers(bot: Bot, deps: Deps): void {
     }
   });
 
+  /** Список кодов администрации: по CODES_PAGE на страницу, с датами создания и истечения. */
+  const CODES_PAGE = 8;
+
+  async function codesView(page: number): Promise<{ text: string; kb: InlineKeyboard }> {
+    const rows = await listCodes(sql, null);
+    const now = nowSec();
+    const pages = Math.max(1, Math.ceil(rows.length / CODES_PAGE));
+    const p = Math.min(Math.max(0, page), pages - 1);
+    const slice = rows.slice(p * CODES_PAGE, p * CODES_PAGE + CODES_PAGE);
+    const kb = new InlineKeyboard();
+    if (!rows.length) return { text: "Кодов нет.", kb };
+    const lines: string[] = [];
+    if (pages > 1) lines.push(`Страница ${p + 1} из ${pages}.`);
+    for (const c of slice) {
+      const acts = await codeActivations(sql, c.id);
+      const expired = c.active === 1 && c.expires_at <= now;
+      lines.push(`${c.code} · ${c.kind === "qr" ? "QR" : "промокод"} · ${fmt(c.value)} · активаций ${c.used_count}/${c.max_activations} · всего активаций: ${acts.length} · создан ${fmtTs(c.created_at)} · действует до ${fmtTs(c.expires_at)}${expired ? " — ИСТЁК" : ""}${c.active ? "" : " · удалён"}`);
+    }
+    lines.push("", "Удалить код: /code del КОД (неиспользованные активации сгорают).");
+    if (pages > 1) {
+      if (p > 0) kb.text("◀", `codes_page:${p - 1}`);
+      kb.text(`${p + 1}/${pages}`, `codes_page:${p}`);
+      if (p + 1 < pages) kb.text("▶", `codes_page:${p + 1}`);
+      kb.row();
+      kb.text("Обновить", `codes_page:${p}`);
+    }
+    return { text: lines.join("\n"), kb };
+  }
+
   bot.command("codes", async (ctx) => {
     const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
     if (!acc || (acc.role !== "admin" && acc.role !== "owner")) return ctx.reply("Недостаточно прав: это команда администрации.");
-    const rows = await listCodes(sql, null);
-    if (!rows.length) return ctx.reply("Кодов нет.");
-    const lines: string[] = [];
-    for (const c of rows.slice(0, 20)) {
-      const acts = await codeActivations(sql, c.id);
-      lines.push(`${c.code} · ${c.kind === "qr" ? "QR" : "промокод"} · ${fmt(c.value)} · активаций ${c.used_count}/${c.max_activations} · всего активаций: ${acts.length}${c.active ? "" : " · удалён"}`);
-    }
-    lines.push("", "Удалить код: /code del КОД (неиспользованные активации сгорают).");
-    await ctx.reply(lines.join("\n"));
+    const { text, kb } = await codesView(0);
+    await ctx.reply(text, kb.inline_keyboard.length ? { reply_markup: kb } : undefined);
+  });
+
+  bot.callbackQuery(/^codes_page:(\d+)$/, async (ctx) => {
+    const acc = ctx.from ? await findByTgId(sql, ctx.from.id) : null;
+    if (!acc || (acc.role !== "admin" && acc.role !== "owner")) return ctx.answerCallbackQuery("Недостаточно прав");
+    const { text, kb } = await codesView(Number(ctx.match![1]));
+    await ctx.answerCallbackQuery("Обновлено");
+    await ctx.editMessageText(text, kb.inline_keyboard.length ? { reply_markup: kb } : undefined);
   });
 
   bot.command("task", async (ctx) => {
