@@ -23,6 +23,10 @@ export async function createReport(
   ts: number,
 ): Promise<ReportRow> {
   if (!input.tag) throw new DomainError("Сначала выберите тэг обращения");
+  // S5-F08: ограничение длины — без него запрос с мегабайтным text писался в БД
+  // и расходился рассылкой админам.
+  if (input.tag.length > 50) throw new DomainError("Слишком длинный тэг обращения");
+  if (input.text && input.text.length > 2000) throw new DomainError("Текст обращения слишком длинный (максимум 2000 символов)");
   const r = await sql.run(
     `INSERT INTO reports (number, account_id, tag, text, ref_kind, ref_id, status, created_at)
      VALUES ((SELECT 'R-' || printf('%06d', COALESCE(MAX(id),0)+1) FROM reports), ?, ?, ?, ?, ?, 'new', ?)`,

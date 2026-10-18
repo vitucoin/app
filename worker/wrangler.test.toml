@@ -1,12 +1,19 @@
 name = "vitucoin-test"
 main = "src/index.ts"
 compatibility_date = "2026-09-01"
-# nodejs_compat нужен для qrcode.toBuffer (PNG использует zlib/Buffer).
+# nodejs_compat нужен для qr-image PNG (zlib/Buffer, которых нет в Workers по
+# умолчанию): /code new qr присылает картинку.
 compatibility_flags = ["nodejs_compat"]
 workers_dev = true
 
 [vars]
 TEST_MODE = "true"
+# Имя тестового бота: deep-link QR в API строится из него (F-007).
+BOT_USERNAME = "ViTuCoin_test_bot"
+
+# F-013: логи console.* сохраняются и читаются в логах CF.
+[observability]
+enabled = true
 
 [triggers]
 crons = ["*/10 * * * *"]

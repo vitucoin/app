@@ -49,12 +49,12 @@ describe("задания", () => {
     expect(await balanceOf(sql, u1.id)).toBe(0);
     expect(await sql.all("SELECT id FROM task_reward_queue WHERE submission_id = ? AND status = 'pending'", (sub as { submissionId: number }).submissionId)).toHaveLength(1);
 
-    await expect(grantApprovedTaskReward(sql, caps, { submissionId: (sub as { submissionId: number }).submissionId, ownerId: admin.id, opId: "reward-admin" }, T0 + 25)).rejects.toThrow(/только владельцу/);
-    expect(await grantApprovedTaskReward(sql, caps, { submissionId: (sub as { submissionId: number }).submissionId, ownerId: owner.id, opId: "reward-1" }, T0 + 30)).toEqual({ ok: true, accountId: u1.id, amount: 40 });
+    await expect(grantApprovedTaskReward(sql, caps, { submissionId: (sub as { submissionId: number }).submissionId, ownerId: admin.id }, T0 + 25)).rejects.toThrow(/только владельцу/);
+    expect(await grantApprovedTaskReward(sql, caps, { submissionId: (sub as { submissionId: number }).submissionId, ownerId: owner.id }, T0 + 30)).toEqual({ ok: true, accountId: u1.id, amount: 40 });
     expect(await balanceOf(sql, u1.id)).toBe(40);
 
     expect(await sql.all("SELECT id FROM ledger WHERE ref = ?", `task:${task.id}:submission:${(sub as { submissionId: number }).submissionId}`)).toHaveLength(1);
-    await expect(grantApprovedTaskReward(sql, caps, { submissionId: (sub as { submissionId: number }).submissionId, ownerId: owner.id, opId: "reward-2" }, T0 + 40)).resolves.toEqual({ ok: false, reason: "Начисление уже проведено" });
+    await expect(grantApprovedTaskReward(sql, caps, { submissionId: (sub as { submissionId: number }).submissionId, ownerId: owner.id }, T0 + 40)).resolves.toEqual({ ok: false, reason: "Начисление уже проведено" });
     await expect(sql.run("DELETE FROM task_reward_queue WHERE submission_id = ?", (sub as { submissionId: number }).submissionId)).rejects.toThrow(/append-only/);
     await expect(sql.run("UPDATE task_reward_queue SET status = 'pending' WHERE submission_id = ?", (sub as { submissionId: number }).submissionId)).rejects.toThrow(/forward-only/);
     expect(await balanceOf(sql, u1.id)).toBe(40);
@@ -130,7 +130,7 @@ describe("задания", () => {
     const approve = await reviewSubmission(sql, caps, { submissionId, approve: true, rejectReason: null, reviewerId: admin.id, opId: "rv-ok" }, T0 + 40);
     expect(approve).toEqual({ ok: true });
     expect(await sql.all("SELECT id FROM task_reward_queue WHERE submission_id = ? AND status = 'pending'", submissionId)).toHaveLength(1);
-    expect(await grantApprovedTaskReward(sql, caps, { submissionId, ownerId: owner.id, opId: "reward-resub" }, T0 + 50)).toEqual({ ok: true, accountId: u1.id, amount: 40 });
+    expect(await grantApprovedTaskReward(sql, caps, { submissionId, ownerId: owner.id }, T0 + 50)).toEqual({ ok: true, accountId: u1.id, amount: 40 });
     expect(await balanceOf(sql, u1.id)).toBe(40);
   });
 

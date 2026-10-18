@@ -1,3 +1,16 @@
+# Деплой ViTuCoin: гейты -> тестовый контур -> прод.
+#
+# Порядок «миграции -> деплой» внутри каждого контура — сознательный:
+# миграции forward-only и обратно совместимы со старым кодом (старый код
+# при новой схеме работает), поэтому наложение миграций до деплоя безопасно.
+#
+# Прод отделён в job с environment: production. Чтобы включить ручное
+# подтверждение прода: Settings -> Environments -> production -> Required reviewers.
+#
+# Пустой GitHub-секрет теперь роняет деплой ДО записи в Cloudflare:
+# шаги «Проверка секретов» падают с явной ошибкой, вместо того чтобы молча
+# записать пустое значение в прод (это открывало bootstrap/webhook).
+
 name: Deploy
 
 on:
@@ -6,7 +19,7 @@ on:
   workflow_dispatch:
 
 jobs:
-  deploy:
+  gates:
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -28,6 +41,38 @@ jobs:
       - name: Тесты
         run: npx vitest run --dir tests
 
+  deploy-test:
+    needs: gates
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: worker
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Установка Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Зависимости воркера
+        run: npm ci --no-audit --no-fund
+
+      - name: Проверка секретов (тест)
+        env:
+          BOT_TOKEN: ${{ secrets.TEST_BOT_TOKEN }}
+          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+          ADMIN_KEY: ${{ secrets.ADMIN_KEY }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          for name in BOT_TOKEN WEBHOOK_SECRET ADMIN_KEY CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Секрет $name пуст"
+              exit 1
+            fi
+          done
+
       - name: Миграции тестового D1
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -38,16 +83,19 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          BOT_TOKEN: ${{ secrets.TEST_BOT_TOKEN }}
+          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+          ADMIN_KEY: ${{ secrets.ADMIN_KEY }}
         run: |
-          printf '%s' "${{ secrets.TEST_BOT_TOKEN }}" | npx wrangler secret put BOT_TOKEN --config wrangler.test.toml
-          printf '%s' "${{ secrets.WEBHOOK_SECRET }}" | npx wrangler secret put WEBHOOK_SECRET --config wrangler.test.toml
-          printf '%s' "${{ secrets.ADMIN_KEY }}" | npx wrangler secret put ADMIN_KEY --config wrangler.test.toml
+          printf '%s' "$BOT_TOKEN" | npx wrangler secret put BOT_TOKEN --config wrangler.test.toml
+          printf '%s' "$WEBHOOK_SECRET" | npx wrangler secret put WEBHOOK_SECRET --config wrangler.test.toml
+          printf '%s' "$ADMIN_KEY" | npx wrangler secret put ADMIN_KEY --config wrangler.test.toml
 
       - name: Деплой тестового воркера
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: npx wrangler deploy --config wrangler.test.toml
+        run: npx wrangler deploy --config wrangler.test.toml --var BUILD_VERSION:${GITHUB_SHA::7}
 
       - name: Bootstrap тестового бота
         env:
@@ -59,6 +107,39 @@ jobs:
           test "$code" = "200"
           node -e 'const r=require("fs").readFileSync("/tmp/test-bootstrap.json","utf8"); if (!JSON.parse(r).ok) process.exit(1)'
 
+  deploy-prod:
+    needs: deploy-test
+    runs-on: ubuntu-latest
+    environment: production
+    defaults:
+      run:
+        working-directory: worker
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Установка Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Зависимости воркера
+        run: npm ci --no-audit --no-fund
+
+      - name: Проверка секретов (прод)
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+          ADMIN_KEY: ${{ secrets.ADMIN_KEY }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          for name in BOT_TOKEN WEBHOOK_SECRET ADMIN_KEY CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Секрет $name пуст"
+              exit 1
+            fi
+          done
+
       - name: Миграции prod D1
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -69,16 +150,19 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+          ADMIN_KEY: ${{ secrets.ADMIN_KEY }}
         run: |
-          printf '%s' "${{ secrets.BOT_TOKEN }}" | npx wrangler secret put BOT_TOKEN
-          printf '%s' "${{ secrets.WEBHOOK_SECRET }}" | npx wrangler secret put WEBHOOK_SECRET
-          printf '%s' "${{ secrets.ADMIN_KEY }}" | npx wrangler secret put ADMIN_KEY
+          printf '%s' "$BOT_TOKEN" | npx wrangler secret put BOT_TOKEN
+          printf '%s' "$WEBHOOK_SECRET" | npx wrangler secret put WEBHOOK_SECRET
+          printf '%s' "$ADMIN_KEY" | npx wrangler secret put ADMIN_KEY
 
       - name: Деплой prod-воркера
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: npx wrangler deploy
+        run: npx wrangler deploy --var BUILD_VERSION:${GITHUB_SHA::7}
 
       - name: Bootstrap prod-бота
         env:

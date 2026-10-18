@@ -31,12 +31,18 @@ export function telegramCreditNotifier(sql: Sql, botToken: string): CreditNotifi
     }
     lines.push(`Баланс: ${fmtAmount(balance)}`);
 
-    const response = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ chat_id: tgId, text: lines.join("\n") }),
-    });
-    if (!response.ok) console.error(`telegram notification failed: ${response.status}`);
+    // Нотификатор вызывается после фиксации перевода: сетевой обрыв не должен
+    // пробрасываться наверх — деньги уже ушли, отправитель не виноват.
+    try {
+      const response = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ chat_id: tgId, text: lines.join("\n") }),
+      });
+      if (!response.ok) console.error(`telegram notification failed: ${response.status}`);
+    } catch (error) {
+      console.error("telegram notification failed:", String(error).slice(0, 200));
+    }
   };
 }
 

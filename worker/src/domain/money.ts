@@ -56,6 +56,23 @@ export interface AccrualInput {
   ref: string | null;
   actorId: number | null;
   opId: string;
+  /**
+   * Писать ли сумму в суточные/месячные accrual_counters. false — для наград
+   * за задания: они не ограничены капами (решение владельца 16-17.10) и не
+   * должны занимать место в лимитах эмиссии кодов (F-036).
+   */
+  countCaps?: boolean;
+}
+
+/**
+ * Эмиссия, входящая в сезонный счётчик: accrual и bonus. Тестовые начисления
+ * исключаются надёжным признаком — kind='test_grant' (миграция 0005), а не
+ * пользовательской строкой reason (F-040: reason обходился владельцем).
+ * Legacy-записи 'bonus' с reason='тестовое начисление' исключены ОДИН РАЗ
+ * при инициализации счётчика миграцией 0007; в рантайме reason не проверяется.
+ */
+export function countsToSeason(kind: LedgerRow["kind"]): boolean {
+  return kind === "accrual" || kind === "bonus";
 }
 
 /** Проверки капов без записи. Возвращает причину отказа или ok. */
@@ -69,13 +86,11 @@ export async function accrueChecks(
   const mKey = monthKey(ts);
   const dKey = dayKey(ts);
 
-  // Сезонный кап считает реальную эмиссию (accrual + bonus от QR-кодов).
-  // Тестовые начисления исключаются: новые пишутся kind='test_grant' (не в списке),
-  // старые (до миграции 0005) — kind='bonus' с reason='тестовое начисление'.
-  // Журнал неизменяем, поэтому переклассификация невозможна — фильтруем по reason.
+  // Сезонный кап — материализованный счётчик (миграция 0007), а не SCAN ledger
+  // на каждой активации (F-010). «Сезон» = весь срок работы системы (F-039,
+  // DECISIONS 18.10): счётчик monotonно растёт и не сбрасывается.
   const season = await sql.all<{ total: number }>(
-    `SELECT COALESCE(SUM(amount),0) AS total FROM ledger
-     WHERE kind IN ('accrual','bonus') AND (reason IS NULL OR reason != 'тестовое начисление')`,
+    "SELECT COALESCE(total, 0) AS total FROM season_counter WHERE id = 1",
   );
   if ((season[0]?.total ?? 0) + amount > opts.capSeason)
     return { ok: false, reason: `Исчерпан сезонный лимит эмиссии: всего за сезон ${season[0]?.total ?? 0} из ${opts.capSeason} витов, запрошено ${amount}.` };
@@ -103,24 +118,35 @@ export async function accrueChecks(
 export function accrueStmts(input: AccrualInput, ts: number): Stmt[] {
   const mKey = monthKey(ts);
   const dKey = dayKey(ts);
-  return [
+  const stmts: Stmt[] = [
     {
       sql: `INSERT INTO ledger (ts, kind, from_id, to_id, amount, reason, ref, actor_id, op_id)
             VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?)`,
       params: [ts, input.kind, input.toId, input.amount, input.reason, input.ref, input.actorId, input.opId],
     },
     { sql: "UPDATE balances SET balance = balance + ?, updated_at = ? WHERE account_id = ?", params: [input.amount, ts, input.toId] },
-    {
-      sql: `INSERT INTO accrual_counters (account_id, period, total) VALUES (?, ?, ?)
-            ON CONFLICT(account_id, period) DO UPDATE SET total = total + excluded.total`,
-      params: [input.toId, mKey, input.amount],
-    },
-    {
-      sql: `INSERT INTO accrual_counters (account_id, period, total) VALUES (?, ?, ?)
-            ON CONFLICT(account_id, period) DO UPDATE SET total = total + excluded.total`,
-      params: [input.toId, dKey, input.amount],
-    },
   ];
+  if (input.countCaps !== false) {
+    stmts.push(
+      {
+        sql: `INSERT INTO accrual_counters (account_id, period, total) VALUES (?, ?, ?)
+              ON CONFLICT(account_id, period) DO UPDATE SET total = total + excluded.total`,
+        params: [input.toId, mKey, input.amount],
+      },
+      {
+        sql: `INSERT INTO accrual_counters (account_id, period, total) VALUES (?, ?, ?)
+              ON CONFLICT(account_id, period) DO UPDATE SET total = total + excluded.total`,
+        params: [input.toId, dKey, input.amount],
+      },
+    );
+  }
+  if (countsToSeason(input.kind)) {
+    stmts.push({
+      sql: "UPDATE season_counter SET total = total + ?, updated_at = ? WHERE id = 1",
+      params: [input.amount, ts],
+    });
+  }
+  return stmts;
 }
 
 /**
@@ -145,7 +171,9 @@ export async function accrue(
 /** Только для изолированного тестового бота: не применяет экономические капы. */
 export async function testGrant(sql: Sql, input: Omit<AccrualInput, "kind" | "reason" | "ref">, ts: number): Promise<void> {
   if (!Number.isInteger(input.amount) || input.amount <= 0) throw new DomainError("Сумма должна быть целым положительным числом");
-  await sql.batch(accrueStmts({ ...input, kind: "test_grant", reason: "тестовое начисление", ref: null }, ts));
+  // countCaps: false — тестовая эмиссия не занимает суточные/месячные счётчики
+  // (урок §36: тестовые начисления не должны ломать прод-капы).
+  await sql.batch(accrueStmts({ ...input, kind: "test_grant", reason: "тестовое начисление", ref: null, countCaps: false }, ts));
 }
 
 /** Корректировка владельца: компенсирующая запись. Положительная сумма — начисление, отрицательная — списание. */

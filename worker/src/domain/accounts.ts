@@ -125,17 +125,26 @@ export async function deleteAccount(
   opts: { burnOnDelete: number },
   ts: number,
 ): Promise<number> {
-  const rest = await balanceOf(sql, accountId);
+  let rest = await balanceOf(sql, accountId);
   if (opts.burnOnDelete && rest > 0) {
-    await sql.batch([
-      {
-        sql: `INSERT INTO ledger (ts, kind, from_id, to_id, amount, reason, ref, actor_id, op_id)
-              VALUES (?, 'burn', ?, ?, ?, 'удаление аккаунта', NULL, ?, ?)`,
-        params: [ts, accountId, burnId, rest, accountId, `del:${accountId}:${ts}`],
-      },
-      { sql: "UPDATE balances SET balance = 0, updated_at = ? WHERE account_id = ?", params: [ts, accountId] },
-      { sql: "UPDATE balances SET balance = balance + ?, updated_at = ? WHERE account_id = ?", params: [rest, ts, burnId] },
-    ]);
+    // op_id БЕЗ ts: `del:<accountId>` — UNIQUE ledger закрывает гонку двух
+    // /delme (F-035). Раньше op_id содержал ts, и два параллельных удаления на
+    // разных секундах давали разные op_id — оба коммитились, burn из воздуха.
+    try {
+      await sql.batch([
+        {
+          sql: `INSERT INTO ledger (ts, kind, from_id, to_id, amount, reason, ref, actor_id, op_id)
+                VALUES (?, 'burn', ?, ?, ?, 'удаление аккаунта', NULL, ?, ?)`,
+          params: [ts, accountId, burnId, rest, accountId, `del:${accountId}`],
+        },
+        { sql: "UPDATE balances SET balance = 0, updated_at = ? WHERE account_id = ?", params: [ts, accountId] },
+        { sql: "UPDATE balances SET balance = balance + ?, updated_at = ? WHERE account_id = ?", params: [rest, ts, burnId] },
+      ]);
+    } catch {
+      // Второй /delme в гонке: op_id уже занят, batch откатился — остаток сожжён
+      // первым удалением, повторно жечь нельзя. Обезличивание ниже идемпотентно.
+      rest = 0;
+    }
   }
   await sql.run(
     `UPDATE accounts SET tg_id = NULL, login = NULL, nick = NULL, tg_username = NULL, deleted_at = ? WHERE id = ?`,

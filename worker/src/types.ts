@@ -5,6 +5,10 @@ export interface Env {
   WEBHOOK_SECRET: string;
   ADMIN_KEY: string;
   TEST_MODE?: string;
+  /** Имя бота контура (@username без @) — deep-link QR в API (F-007). */
+  BOT_USERNAME?: string;
+  /** Короткий git-sha деплоя (--var BUILD_VERSION из CI) — версия в /api/health. */
+  BUILD_VERSION?: string;
   /** Только локальная разработка: базовый адрес API Telegram (мок). В проде не задан. */
   TG_API_ROOT?: string;
 }
@@ -50,15 +54,6 @@ export function d1Sql(db: D1Database): Sql {
       return rs.map((r) => ({ changes: r.meta.changes ?? 0 }));
     },
   };
-}
-
-export class DbError extends Error {
-  constructor(
-    message: string,
-    readonly cause?: unknown,
-  ) {
-    super(message);
-  }
 }
 
 /** Ошибка домена: сообщение можно показать пользователю. status — HTTP-код ответа API. */
