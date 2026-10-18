@@ -267,6 +267,31 @@ describe("пункт 7: группировка команд", () => {
     expect(JSON.stringify(sent[sent.length - 1]!.reply_markup)).toContain("mn_kind:want");
   });
 
+  it("/codes: листание по страницам, даты создания и истечения, метка ИСТЁК", async () => {
+    const { sql, rand, bot, owner, sent, edited } = await setup();
+    const { createCode } = await import("../src/domain/codes");
+    // Реальное время: обработчик сравнивает expires_at с nowSec() (не T0).
+    const now = Math.floor(Date.now() / 1000);
+    // 10 кодов: 8 на первую страницу, 2 на вторую; первый короткий и созданный 2 ч назад — истёк.
+    for (let i = 0; i < 10; i++) {
+      await createCode(sql, rand, { kind: "promo", value: 50, maxActivations: 3, hours: i === 0 ? 1 : 48, label: null, createdBy: owner.id }, i === 0 ? now - 7200 : now + i);
+    }
+    await bot.handleUpdate(cmd(1, owner.tg_id!, "/codes"));
+    const first = sent[sent.length - 1]!;
+    const markup = JSON.stringify(first.reply_markup);
+    expect(markup).toContain("codes_page:1");
+    expect(first.text).toContain("Страница 1 из 2");
+    expect(first.text).toContain("создан ");
+    expect(first.text).toContain("действует до ");
+    // listCodes сортирует по id DESC: первый созданный (истёкший) код — в конце списка, страница 2.
+    await bot.handleUpdate(callback(2, owner.tg_id!, "codes_page:1"));
+    const second = edited[edited.length - 1]!;
+    expect(second.text).toContain("Страница 2 из 2");
+    expect(second.text).toContain("ИСТЁК");
+    expect(first.text).not.toContain("ИСТЁК");
+    expect(JSON.stringify(second.reply_markup)).toContain("codes_page:0");
+  });
+
   it("/task без аргументов — компактное меню с кнопкой создания", async () => {
     const { bot, admin, sent } = await setup();
     await bot.handleUpdate(cmd(1, admin.tg_id!, "/task"));
