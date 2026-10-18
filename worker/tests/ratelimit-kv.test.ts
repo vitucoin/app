@@ -108,4 +108,54 @@ describe("частотные лимиты переводов на kvFlagStore", 
     if (!third.ok) expect(third.reason).toContain("приостановлены");
     expect(await isModuleOn(store, "transfers")).toBe(false);
   });
+
+  it("приоритет отказов: часовой лимит важнее парного ключа", async () => {
+    const { store } = makeEnv();
+    const lim = limits({ transferPerHour: 3 });
+    const hourKey = `rl:tr:1:${Math.floor(T0 / 3600)}`;
+    await store.put(hourKey, "3", 7200);
+    await store.put("rl:trp:1:5", "1", 60);
+    const res = await checkTransferRate(store, lim, 1, 5, T0);
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.reason).toContain("за час");
+  });
+
+  it("приоритет отказов: парный ключ важнее флуд-рубильника", async () => {
+    const { store } = makeEnv();
+    const lim = limits({ floodTransfersPerMin: 0 });
+    await store.put("rl:trp:1:5", "1", 60);
+    const res = await checkTransferRate(store, lim, 1, 5, T0);
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.reason).toContain("раза в минуту");
+  });
+
+  it("registerTransfer пишет все три ключа с правильными значениями и TTL", async () => {
+    const { store } = makeEnv();
+    const puts: Array<{ key: string; value: string; ttlSec?: number }> = [];
+    const spy = {
+      get: (key: string) => store.get(key),
+      async put(key: string, value: string, ttlSec?: number) {
+        puts.push({ key, value, ttlSec });
+        await store.put(key, value, ttlSec);
+      },
+      delete: (key: string) => store.delete(key),
+      list: (prefix: string) => store.list(prefix),
+    };
+    const lim = limits({ transferSameRecipientSec: 45 });
+    const hourKey = `rl:tr:7:${Math.floor((T0 + 5) / 3600)}`;
+    const floodKey = `rl:flood:${Math.floor((T0 + 5) / 60)}`;
+    await store.put(hourKey, "2", 7200);
+    await store.put(floodKey, "5", 120);
+
+    await registerTransfer(spy, lim, 7, 8, T0 + 5);
+
+    expect(puts).toHaveLength(3);
+    const byKey = new Map(puts.map((p) => [p.key, p]));
+    expect(byKey.get(hourKey)).toMatchObject({ value: "3", ttlSec: 7200 });
+    expect(byKey.get("rl:trp:7:8")).toMatchObject({ value: "1", ttlSec: 45 });
+    expect(byKey.get(floodKey)).toMatchObject({ value: "6", ttlSec: 120 });
+    // Записи действительно долетели до хранилища.
+    expect(await store.get(hourKey)).toBe("3");
+    expect(await store.get(floodKey)).toBe("6");
+  });
 });

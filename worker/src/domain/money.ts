@@ -250,19 +250,21 @@ export async function history(sql: Sql, accountId: number, limit = 20, offset = 
   }));
 }
 
-/** Сверка целостности: сумма журнала по счёту против кэша баланса. */
+/**
+ * Сверка целостности: сумма журнала по счёту против кэша баланса.
+ * Один запрос: агрегат журнала LEFT JOIN balances; аккаунт без строки
+ * balances трактуется как кэш 0 (зеркалит семантику balanceOf).
+ */
 export async function integrityCheck(sql: Sql): Promise<Array<{ account_id: number; journal: number; cached: number }>> {
-  const rows = await sql.all<{ account_id: number; journal: number }>(
-    `SELECT account_id, SUM(delta) AS journal FROM (
-       SELECT from_id AS account_id, -amount AS delta FROM ledger WHERE from_id IS NOT NULL
-       UNION ALL
-       SELECT to_id AS account_id, amount AS delta FROM ledger WHERE to_id IS NOT NULL
-     ) GROUP BY account_id`,
+  return sql.all<{ account_id: number; journal: number; cached: number }>(
+    `SELECT j.account_id, j.journal, COALESCE(b.balance, 0) AS cached FROM (
+       SELECT account_id, SUM(delta) AS journal FROM (
+         SELECT from_id AS account_id, -amount AS delta FROM ledger WHERE from_id IS NOT NULL
+         UNION ALL
+         SELECT to_id AS account_id, amount AS delta FROM ledger WHERE to_id IS NOT NULL
+       ) GROUP BY account_id
+     ) j
+     LEFT JOIN balances b ON b.account_id = j.account_id
+     WHERE j.journal <> COALESCE(b.balance, 0)`,
   );
-  const out: Array<{ account_id: number; journal: number; cached: number }> = [];
-  for (const r of rows) {
-    const cached = await balanceOf(sql, r.account_id);
-    if (cached !== r.journal) out.push({ account_id: r.account_id, journal: r.journal, cached });
-  }
-  return out;
 }
