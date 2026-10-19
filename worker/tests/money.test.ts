@@ -270,3 +270,46 @@ describe("логины", () => {
     expect(found?.id).toBe(a.id);
   });
 });
+
+describe("сверка целостности", () => {
+  it("ловит расхождение между журналом и кэшем баланса", async () => {
+    const { sql, a } = await setup();
+    // запись в журнал есть (+50), а кэш двинут только на +30
+    await sql.run(
+      "INSERT INTO ledger (ts, kind, from_id, to_id, amount, reason, ref, actor_id, op_id) VALUES (?, 'bonus', NULL, ?, ?, 'расхождение', NULL, ?, ?)",
+      T0, a.id, 50, a.id, "integ-mismatch",
+    );
+    await sql.run("UPDATE balances SET balance = balance + 30 WHERE account_id = ?", a.id);
+
+    expect(await integrityCheck(sql)).toEqual([{ account_id: a.id, journal: 50, cached: 30 }]);
+  });
+
+  it("аккаунт с записями журнала, но без строки balances: cached = 0", async () => {
+    const { sql, a } = await setup();
+    await sql.run(
+      "INSERT INTO ledger (ts, kind, from_id, to_id, amount, reason, ref, actor_id, op_id) VALUES (?, 'bonus', NULL, ?, ?, 'без кэша', NULL, ?, ?)",
+      T0, a.id, 40, a.id, "integ-no-balance-row",
+    );
+    await sql.run("DELETE FROM balances WHERE account_id = ?", a.id);
+
+    expect(await integrityCheck(sql)).toEqual([{ account_id: a.id, journal: 40, cached: 0 }]);
+  });
+
+  it("при полном соответствии возвращает пустой массив", async () => {
+    const { sql, a, b } = await setup();
+    await accrue(sql, caps, { toId: a.id, amount: 100, kind: "accrual", reason: "старт", ref: null, actorId: null, opId: "op0" }, T0);
+    await accrue(sql, caps, { toId: b.id, amount: 25, kind: "bonus", reason: "код", ref: null, actorId: null, opId: "op1" }, T0);
+    expect(await integrityCheck(sql)).toEqual([]);
+  });
+
+  it("перевод между двумя аккаунтами не даёт ложных расхождений", async () => {
+    const { sql, a, b } = await setup();
+    await accrue(sql, caps, { toId: a.id, amount: 100, kind: "accrual", reason: "старт", ref: null, actorId: null, opId: "op0" }, T0);
+    await transfer(sql, { fromId: a.id, toId: b.id, amount: 35 }, "op1", T0);
+    await transfer(sql, { fromId: b.id, toId: a.id, amount: 10 }, "op2", T0);
+    await transfer(sql, { fromId: a.id, toId: b.id, amount: 5 }, "op3", T0);
+    expect(await balanceOf(sql, a.id)).toBe(70);
+    expect(await balanceOf(sql, b.id)).toBe(30);
+    expect(await integrityCheck(sql)).toEqual([]);
+  });
+});

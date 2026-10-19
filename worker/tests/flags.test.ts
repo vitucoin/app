@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { memFlagStore, isModuleOn, isReadonly, setFlag, allFlags, packFlag, unpackFlag } from "../src/flags";
-import { T0 } from "./harness";
+import { memFlagStore, isModuleOn, isReadonly, setFlag, allFlags, packFlag, unpackFlag, kvFlagStore, MODULES } from "../src/flags";
+import type { FlagStore } from "../src/flags";
+import { makeFakeKv, T0 } from "./harness";
 
 describe("аварийный режим", () => {
   it("отключённый модуль блокирует запись, остальные живут", async () => {
@@ -70,5 +71,51 @@ describe("packFlag/unpackFlag (контракт версии 2)", () => {
 
   it("строка без | возвращается как есть (legacy)", () => {
     expect(unpackFlag("raw", T0)).toBe("raw");
+  });
+});
+
+describe("параллельные чтения KV (без последовательных round-trip)", () => {
+  it("isModuleOn при readonly=1 возвращает false для любого модуля, оба чтения происходят", async () => {
+    const base = memFlagStore();
+    await setFlag(base, "readonly", true, 30);
+    let getCalls = 0;
+    const counting: FlagStore = {
+      ...base,
+      async get(key) {
+        getCalls++;
+        return base.get(key);
+      },
+    };
+    for (const m of MODULES) expect(await isModuleOn(counting, m)).toBe(false);
+    expect(getCalls).toBe(2 * MODULES.length); // readonly и флаг модуля читаются оба
+  });
+
+  it("allFlags возвращает все 8 ключей при частично выставленных флагах", async () => {
+    const store = memFlagStore();
+    await setFlag(store, "tasks", true, 30);
+    await setFlag(store, "market", true, 30);
+    const flags = await allFlags(store);
+    expect(Object.keys(flags).sort()).toEqual(["readonly", ...MODULES].sort());
+    expect(flags.tasks).toBe(true);
+    expect(flags.market).toBe(true);
+    expect(flags.readonly).toBe(false);
+    expect(flags.transfers).toBe(false);
+    expect(flags.promo).toBe(false);
+    expect(flags.reports).toBe(false);
+    expect(flags.signup).toBe(false);
+    expect(flags.shop).toBe(false);
+  });
+
+  it("kvFlagStore.list сохраняет порядок ключей и пропускает истёкшие", async () => {
+    const clock = T0;
+    const kv = makeFakeKv(() => clock);
+    const store = kvFlagStore(kv, () => clock);
+    // Порядок вставки намеренно не алфавитный; истёкший ключ — между живыми.
+    await kv.put("flag:zzz", packFlag("1", 600, clock));
+    await kv.put("flag:expired", packFlag("1", 60, clock - 120)); // срок в прошлом
+    await kv.put("flag:aaa", packFlag("1", 600, clock));
+    const listed = await store.list("flag:");
+    expect(listed.map((x) => x.key)).toEqual(["flag:zzz", "flag:aaa"]);
+    expect(listed.every((x) => x.value === "1")).toBe(true);
   });
 });

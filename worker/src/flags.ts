@@ -134,11 +134,12 @@ export function kvFlagStore(kv: KVNamespace, now: () => number = () => Date.now(
       let cursor: string | undefined;
       for (;;) {
         const r = await kv.list({ prefix, cursor });
-        for (const k of r.keys) {
+        const entries = await Promise.all(r.keys.map(async (k) => {
           const raw = await kv.get(k.name);
           const v = raw === null ? null : unpack(raw);
-          if (v !== null) out.push({ key: k.name, value: v });
-        }
+          return v === null ? null : { key: k.name, value: v };
+        }));
+        for (const e of entries) if (e !== null) out.push(e);
         if (!r.list_complete) cursor = r.cursor;
         else break;
       }
@@ -218,8 +219,9 @@ export function flagExpirySec(raw: string): number | null {
 
 /** readonly выключает все модули сразу; отдельный флаг модуля выключает только его. */
 export async function isModuleOn(store: FlagStore, name: ModuleName): Promise<boolean> {
-  if ((await store.get(flagKey("readonly"))) === "1") return false;
-  return (await store.get(flagKey(name))) !== "1";
+  const [readonly, module] = await Promise.all([store.get(flagKey("readonly")), store.get(flagKey(name))]);
+  if (readonly === "1") return false;
+  return module !== "1";
 }
 
 export async function isReadonly(store: FlagStore): Promise<boolean> {
@@ -233,7 +235,8 @@ export async function setFlag(store: FlagStore, name: FlagName, on: boolean, tim
 
 export async function allFlags(store: FlagStore): Promise<Record<FlagName, boolean>> {
   const names: FlagName[] = ["readonly", ...MODULES];
+  const values = await Promise.all(names.map((n) => store.get(flagKey(n))));
   const out = {} as Record<FlagName, boolean>;
-  for (const n of names) out[n] = (await store.get(flagKey(n))) === "1";
+  names.forEach((n, i) => { out[n] = values[i] === "1"; });
   return out;
 }
