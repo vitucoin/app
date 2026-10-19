@@ -340,7 +340,11 @@ export function buildApi(deps: ApiDeps): Hono {
     return { ok: true, burned: r.burned };
   }, { maxAgeSec: FRESH_SEC }));
 
-  app.post("/api/admin/flags", withAdmin(async (ctx, body) => {
+  // withUser, а не withAdmin: дежурный (is_duty=1) имеет роль user, но ему
+  // разрешён рубильник readonly — canRepair внутри ветки. Через withAdmin
+  // (assertModerator) ветка была недостижима: дежурный получал 403 раньше неё.
+  // Ролевые проверки для всех случаев — внутри хендлера, как в боте (/repair).
+  app.post("/api/admin/flags", withUser(async (ctx, body) => {
     const name = String(body.module ?? "");
     // S5-F10: whitelist вместо `name as never` — неизвестный модуль больше не
     // создаёт мусорный flag-ключ.

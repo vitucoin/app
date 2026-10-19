@@ -309,13 +309,33 @@ describe("buildApi: POST /api/admin/flags", () => {
     expect(audits2).toHaveLength(1);
   });
 
-  it("дежурный (is_duty=1, роль user) не проходит withAdmin — 403 раньше canRepair", async () => {
-    const { sql, api, owner, user } = await setup();
+  it("дежурный (is_duty=1, роль user) дёргает рубильник readonly через API — как в боте /repair", async () => {
+    const { sql, flags, api, owner, user } = await setup();
     await setRole(sql, owner.id, user.id, "user", 1, T0); // дежурный
+    const on = await call(api, tg(user), "/api/admin/flags", "POST", { module: "readonly", on: true });
+    expect(on.status).toBe(200);
+    expect(await flags.get("flag:readonly")).toBe("1");
+    const audits = await sql.all<{ action: string; detail: string }>("SELECT action, detail FROM audit_log WHERE action LIKE 'repair_%' ORDER BY id");
+    expect(audits[0]).toEqual({ action: "repair_on", detail: "flag=readonly" });
+
+    const off = await call(api, tg(user), "/api/admin/flags", "POST", { module: "readonly", on: false });
+    expect(off.status).toBe(200);
+    expect(await flags.get("flag:readonly")).toBeNull();
+  });
+
+  it("дежурный не управляет прочими модулями — 400", async () => {
+    const { sql, api, owner, user } = await setup();
+    await setRole(sql, owner.id, user.id, "user", 1, T0);
+    const res = await call(api, tg(user), "/api/admin/flags", "POST", { module: "market", on: true });
+    expect(res.status).toBe(400);
+    expect(errOf(await res.json())).toBe("Модулями управляет только владелец");
+  });
+
+  it("обычный участник (не дежурный) не дёргает readonly — 400", async () => {
+    const { api, user } = await setup();
     const res = await call(api, tg(user), "/api/admin/flags", "POST", { module: "readonly", on: true });
-    // withAdmin требует роль owner/admin — дежурный с ролью user её не проходит:
-    // фиксируем текущую семантику (403 от assertModerator, раньше canRepair).
-    expect(res.status).toBe(403);
+    expect(res.status).toBe(400);
+    expect(errOf(await res.json())).toBe("Рубильник доступен владельцу и дежурному");
   });
 });
 
