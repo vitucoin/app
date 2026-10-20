@@ -6,7 +6,7 @@ import { assertModerator } from "../domain/roles";
 import { activateCode } from "../domain/codes";
 import { reviewSubmission, submitTask } from "../domain/tasks";
 import { answerReport, createReport } from "../domain/reports";
-import { addMarketMessage, deliverMarketOrder, disputeMarketOrder, rejectMarketApplication } from "../domain/market";
+import { addMarketMessage, deliverMarketOrder, disputeMarketOrder, rejectMarketApplication, marketGross } from "../domain/market";
 import { telegramCreditNotifier } from "../notifications";
 import { reportAcceptedText } from "./text";
 import type { SharedCtx } from "./shared";
@@ -92,14 +92,17 @@ export function registerWizardsText(sh: SharedCtx): void {
       }
       if (st.step === 1) {
         if (text.length > 1000) return ctx.reply("Описание слишком длинное (до 1000 символов). Напишите короче.");
-        st.data.description = text; st.step = 2; await wizPut(from.id, st); return ctx.reply("Шаг 3: цена в витах. Напишите целое число.");
+        st.data.description = text; st.step = 2; await wizPut(from.id, st);
+        return ctx.reply(`Шаг 3: сумма исполнителю в витах — столько он получит на руки. Напишите целое число (заказчику спишется больше: +${settings.marketFeePercent}% комиссия рынка).`);
       }
       if (st.step === 2) {
         const price = Number(text);
-        if (!Number.isInteger(price) || price <= 0) return ctx.reply("Цена — целое положительное число в витах. Напишите ещё раз.");
+        if (!Number.isInteger(price) || price <= 0) return ctx.reply("Сумма — целое положительное число в витах. Напишите ещё раз.");
         st.data.price = text; st.step = 3; await wizPut(from.id, st);
+        const gross = marketGross(price, settings.marketFeePercent);
         const kb = new InlineKeyboard().text("Нужно фото или видео", "mn_proof:1").text("Без подтверждения", "mn_proof:0").row();
-        return ctx.reply("Последний шаг: понадобится ли исполнителю подтверждение работы?", { reply_markup: kb });
+        const who = st.data.lotKind === "offer" ? "Заказчику спишется" : "С вас спишется";
+        return ctx.reply(`Исполнитель получит: ${fmt(price)}\n${who} при одобрении: ${fmt(gross)} (включая комиссию рынка ${fmt(gross - price)}).\n\nПоследний шаг: понадобится ли исполнителю подтверждение работы?`, { reply_markup: kb });
       }
       return ctx.reply("Нажмите кнопку: понадобится ли исполнителю подтверждение работы?");
     }

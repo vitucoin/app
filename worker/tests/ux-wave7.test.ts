@@ -7,7 +7,7 @@ import { memFlagStore } from "../src/flags";
 import { registerHandlers } from "../src/bot/handlers";
 import { accrue } from "../src/domain/money";
 import { createTask, submitTask } from "../src/domain/tasks";
-import { createMarketLot, moderateMarketLot, applyToMarketLot } from "../src/domain/market";
+import { createMarketLot, marketGross, moderateMarketLot, applyToMarketLot } from "../src/domain/market";
 import { createReport, answerReport } from "../src/domain/reports";
 
 const TOKEN = "123456:TESTTOKEN";
@@ -205,9 +205,10 @@ describe("пункт 6: рынок разделён на задания (want) �
     // Автор-исполнитель получил уведомление «хочет заказать».
     expect(sent.some((m) => String(m.chatId) === String(user.tg_id) && m.text.includes("хочет заказать"))).toBe(true);
 
-    // Автор одобряет: эскроу замораживается у ЗАКАЗЧИКА (user2).
+    // Автор одобряет: эскроу замораживается у ЗАКАЗЧИКА (user2) — валовая
+    // сумма (net 100 + комиссия рынка 5%).
     await bot.handleUpdate(callback(2, user.tg_id!, "market_allow:1@mo:0:0:0:0"));
-    expect(await balanceOf(sql, user2.id)).toBe(400);
+    expect(await balanceOf(sql, user2.id)).toBe(500 - marketGross(100, DEFAULT_SETTINGS.marketFeePercent));
     expect(await balanceOf(sql, user.id)).toBe(0);
     // Заказчик уведомлён про заморозку.
     expect(sent.some((m) => String(m.chatId) === String(user2.tg_id) && m.text.includes("заморожены"))).toBe(true);

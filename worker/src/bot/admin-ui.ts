@@ -14,7 +14,7 @@ import { accrue, correct, testGrant } from "../domain/money";
 import { codeActivations, createCode, deleteCode, listCodes } from "../domain/codes";
 import { pendingSubmissions, pendingTaskRewards } from "../domain/tasks";
 import { listReports } from "../domain/reports";
-import { closeMarketLot, moderateMarketLot } from "../domain/market";
+import { closeMarketLot, marketGross, moderateMarketLot } from "../domain/market";
 import { escHtml, roleLabel } from "./text";
 import type { SharedCtx } from "./shared";
 import { MARKET_OFF_TEXT, caps, fmt, parseSource } from "./shared";
@@ -213,9 +213,10 @@ export function registerAdminUi(sh: SharedCtx): void {
     if (lot.status === "open" && lot.moderation_status === "approved") kb.text("Снять с публикации", `lot_close:${lotId}`).row();
     kb.text("Написать автору", `lot_message:${lotId}`).row();
     kb.text("Назад", "admin_menu");
+    const gross = marketGross(lot.price, settings.marketFeePercent);
     await ctx.answerCallbackQuery();
     await ctx.reply(
-      `${lot.lot_kind === "offer" ? "Услуга" : "Задание"} #${lot.id} (${state})\nНазвание: ${lot.title}\nОписание: ${lot.description ?? "—"}\nЦена: ${fmt(lot.price)}\nАвтор: ${lot.author_login ?? "—"}`,
+      `${lot.lot_kind === "offer" ? "Услуга" : "Задание"} #${lot.id} (${state})\nНазвание: ${lot.title}\nОписание: ${lot.description ?? "—"}\nИсполнитель получит: ${fmt(lot.price)}\nЗаказчику спишется: ${fmt(gross)} (комиссия ${fmt(gross - lot.price)})\nАвтор: ${lot.author_login ?? "—"}`,
       { reply_markup: kb },
     );
   });

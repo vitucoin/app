@@ -16,12 +16,24 @@ export interface MarketLot {
   created_at: number;
 }
 
+/**
+ * Валовая сумма заказа: сколько спишется с заказчика, если исполнитель
+ * получает net. Комиссия рынка начисляется СВЕРХ суммы исполнителя
+ * (композиция как у FunPay: продавец указывает чистую сумму, покупатель
+ * платит больше). Округление вверх — комиссия никогда не в минус казне.
+ */
+export function marketGross(net: number, feePercent: number): number {
+  return Math.ceil((net * 100) / (100 - feePercent));
+}
+
 export async function createMarketLot(sql: Sql, input: {authorId: number; title: string; description: string; price: number; proofRequired: boolean; ts: number; kind?: "offer" | "want"}): Promise<MarketLot> {
   const title = input.title.trim(), description = input.description.trim();
   if (!title || !description) throw new DomainError("Нужны название и описание задания");
-  // Минимум 2 вита: при цене 1 комиссия ceil(5%) = 1 и выплата исполнителю
-  // равна 0 — заказ невозможно закрыть (F-037).
-  if (!Number.isInteger(input.price) || input.price < 2) throw new DomainError("Цена должна быть целым числом не меньше 2 витов");
+  // price — сумма, которую получит исполнитель (net). Заказчику спишется
+  // marketGross(net, комиссия). Минимум 1 вит: при net=1 и 5% gross=2, fee=1,
+  // выплата положительна — прежняя проблема нулевой выплаты (F-037) исключена
+  // самой композицией.
+  if (!Number.isInteger(input.price) || input.price < 1) throw new DomainError("Сумма должна быть целым числом не меньше 1 вита");
   const kind = input.kind === "offer" ? "offer" : "want";
   const r = await sql.run("INSERT INTO market_lots (kind,title,description,price,author_id,status,created_at,moderation_status,proof_required) VALUES (?,?,?,?,?,?,?,?,?)", kind, title, description, input.price, input.authorId, "closed", input.ts, "pending", input.proofRequired ? 1 : 0);
   if (r.changes !== 1) throw new DomainError("Не удалось создать объявление");
@@ -76,6 +88,9 @@ export async function applyToMarketLot(sql: Sql, input: {lotId: number; applican
  * offer — автор=исполнитель, откликнувшийся=заказчик (эскроу замораживается
  * у откликнувшегося). Дальнейший цикл (доставка/приёмка/спор) определяется
  * только buyer_id/seller_id заказа и от kind не зависит.
+ * Композиция комиссии: lot.price — сумма исполнителя (net), с покупателя
+ * списывается gross = ceil(net·100/(100−feePercent)); fee = gross − net
+ * остаётся в казне. При выплате payout = amount − fee = net.
  * Баланс проверяется до batch (дружественный отказ), а гонку закрывает триггер
  * balances_no_negative: дебет без охранителей падает и откатывает весь batch.
  * Двойное одобрение исключает UNIQUE op_id в ledger — повторный batch падает целиком.
@@ -86,15 +101,18 @@ export async function approveMarketApplication(sql: Sql, input: {applicationId: 
   if (app.author_id !== input.authorId) return {ok: false as const, reason: "Разрешить выполнение может только автор объявления"};
   if (app.status !== "pending") return {ok: false as const, reason: "Заявка уже рассмотрена"};
   if (app.lot_status !== "open" || app.lot_moderation !== "approved") return {ok: false as const, reason: "Задание уже закрыто"};
-  if (!Number.isInteger(input.feePercent) || input.feePercent < 0 || input.feePercent > 100) throw new DomainError("Некорректная комиссия рынка");
+  if (!Number.isInteger(input.feePercent) || input.feePercent < 0 || input.feePercent >= 100) throw new DomainError("Некорректная комиссия рынка");
   const treasury = (await sql.all<{id: number}>("SELECT id FROM accounts WHERE kind='treasury'"))[0]?.id;
   if (!treasury) throw new DomainError("Счёт казны не найден");
   // want: платит автор (заказчик). offer: платит откликнувшийся (заказчик).
   const buyerId = app.lot_kind === "offer" ? app.applicant_id : app.author_id;
   const sellerId = app.lot_kind === "offer" ? app.author_id : app.applicant_id;
+  // lot.price — сумма исполнителя (net). Заказчику списывается валовая сумма
+  // с комиссией рынка сверху: gross = net + fee, fee остаётся в казне.
+  const gross = marketGross(app.price, input.feePercent);
+  const fee = gross - app.price;
   const balance = (await sql.all<{balance: number}>("SELECT balance FROM balances WHERE account_id=?", buyerId))[0]?.balance ?? 0;
-  if (balance < app.price) return {ok: false as const, reason: "Недостаточно витов для резервирования под заказ"};
-  const fee = Math.ceil(app.price * input.feePercent / 100);
+  if (balance < gross) return {ok: false as const, reason: `Недостаточно витов: с вас спишется ${gross} (сумма исполнителя ${app.price} + комиссия рынка ${fee})`};
   // Порядок batch: заявка → заказ → закрытие лота → деньги. Заказ вставляется
   // ПОКА лот ещё открыт — так guard-триггеры миграций 0007/0008 работают: вставка
   // held-заказа без одобренной заявки (для offer — у buyer, для want — у seller)
@@ -104,11 +122,11 @@ export async function approveMarketApplication(sql: Sql, input: {applicationId: 
   try {
     rs = await sql.batch([
       {sql: "UPDATE market_applications SET status='approved',reviewed_at=? WHERE id=? AND status='pending'", params: [input.ts, input.applicationId]},
-      {sql: "INSERT INTO market_orders(lot_id,buyer_id,seller_id,amount,fee,status,created_at,updated_at) VALUES(?,?,?,?,?,'held',?,?)", params: [app.lot_id, buyerId, sellerId, app.price, fee, input.ts, input.ts]},
+      {sql: "INSERT INTO market_orders(lot_id,buyer_id,seller_id,amount,fee,status,created_at,updated_at) VALUES(?,?,?,?,?,'held',?,?)", params: [app.lot_id, buyerId, sellerId, gross, fee, input.ts, input.ts]},
       {sql: "UPDATE market_lots SET status='closed' WHERE id=? AND status='open' AND moderation_status='approved'", params: [app.lot_id]},
-      {sql: "INSERT INTO ledger(ts,kind,from_id,to_id,amount,reason,ref,actor_id,op_id) VALUES(?,'purchase',?,?,?,'заморозка рынка',?,?,?)", params: [input.ts, buyerId, treasury, app.price, `market:application:${input.applicationId}`, buyerId, `market:hold:${input.applicationId}`]},
-      {sql: "UPDATE balances SET balance=balance-?,updated_at=? WHERE account_id=?", params: [app.price, input.ts, buyerId]},
-      {sql: "UPDATE balances SET balance=balance+?,updated_at=? WHERE account_id=?", params: [app.price, input.ts, treasury]},
+      {sql: "INSERT INTO ledger(ts,kind,from_id,to_id,amount,reason,ref,actor_id,op_id) VALUES(?,'purchase',?,?,?,'заморозка рынка',?,?,?)", params: [input.ts, buyerId, treasury, gross, `market:application:${input.applicationId}`, buyerId, `market:hold:${input.applicationId}`]},
+      {sql: "UPDATE balances SET balance=balance-?,updated_at=? WHERE account_id=?", params: [gross, input.ts, buyerId]},
+      {sql: "UPDATE balances SET balance=balance+?,updated_at=? WHERE account_id=?", params: [gross, input.ts, treasury]},
     ]);
   } catch (e) {
     // Нехватка средств (гонка после pre-check) — исключение наверх, как раньше.
@@ -122,7 +140,7 @@ export async function approveMarketApplication(sql: Sql, input: {applicationId: 
   if (rs[0]?.changes !== 1) return {ok: false as const, reason: "Заявка уже рассмотрена"};
   const orderId = (await sql.all<{id: number}>("SELECT id FROM market_orders WHERE lot_id=? AND buyer_id=? AND seller_id=? ORDER BY id DESC LIMIT 1", app.lot_id, buyerId, sellerId))[0]?.id;
   if (!orderId) throw new DomainError("Заказ удержания не найден");
-  await auditRich(sql, input.ts, app.author_id, "market_order_hold", orderId, `amount=${app.price} fee=${fee}`, { application_id: input.applicationId, amount: app.price, fee, buyer_id: buyerId, seller_id: sellerId });
+  await auditRich(sql, input.ts, app.author_id, "market_order_hold", orderId, `gross=${gross} net=${app.price} fee=${fee}`, { application_id: input.applicationId, amount: gross, net: app.price, fee, buyer_id: buyerId, seller_id: sellerId });
   return {ok: true as const, orderId, fee};
 }
 
@@ -167,8 +185,9 @@ export async function confirmMarketOrder(sql: Sql, input: {orderId: number; buye
   const payout = order.amount - order.fee;
   if (payout < 0) throw new DomainError("Комиссия больше суммы заказа — обратитесь к администрации");
   try {
-    // Выплата 0 (цена 1 при комиссии 5% и т.п.): заказ закрывается без движения
-    // денег — ledger требует amount > 0 (F-037). Новые лоты с ценой < 2 не создаются.
+    // Выплата 0 возможна только для legacy-заказов старой модели (price=1,
+    // fee=price): заказ закрывается без движения денег — ledger требует
+    // amount > 0 (F-037). В новой композиции net>=1 даёт payout>=1.
     const moneyStmts = payout === 0 ? [] : [
       {sql: "UPDATE balances SET balance=balance-?,updated_at=? WHERE account_id=?", params: [payout, input.ts, treasury]},
       {sql: "UPDATE balances SET balance=balance+?,updated_at=? WHERE account_id=?", params: [payout, input.ts, order.seller_id]},
