@@ -12,6 +12,7 @@ import {
   createMarketLot,
   deliverMarketOrder,
   listMarketLots,
+  marketGross,
   rateOrder,
   resolveMarketDispute,
 } from "../domain/market";
@@ -79,7 +80,11 @@ export function registerMarketUi(sh: SharedCtx): void {
       for (const lot of slice) {
         const isOffer = lot.kind === "offer";
         const who = isOffer ? "Исполнитель" : "Заказчик";
-        lines.push(`${isOffer ? "Услуга" : "Задание"} #${lot.id}: ${lot.title}\n${lot.description}\nЦена: ${fmt(lot.price)} · ${who}: ${authors.get(lot.author_id) ?? "—"}${lot.proof_required ? "\nПонадобится фото или видео результата" : ""}`);
+        const gross = marketGross(lot.price, settings.marketFeePercent);
+        const priceLine = gross === lot.price
+          ? `Сумма: ${fmt(lot.price)}`
+          : `Исполнитель получит: ${fmt(lot.price)} · заказчику спишется ${fmt(gross)} (+${settings.marketFeePercent}% комиссия)`;
+        lines.push(`${isOffer ? "Услуга" : "Задание"} #${lot.id}: ${lot.title}\n${lot.description}\n${priceLine} · ${who}: ${authors.get(lot.author_id) ?? "—"}${lot.proof_required ? "\nПонадобится фото или видео результата" : ""}`);
         kb.text(isOffer ? `Заказать #${lot.id}` : `Взять задание #${lot.id}`, `market_apply:${lot.id}`).row();
       }
       if (pages > 1) {
@@ -203,11 +208,16 @@ export function registerMarketUi(sh: SharedCtx): void {
       sections.push("", "<b>Мои заказы в работе</b>");
       const slice = orders.slice(p.ord * MO_PAGE, p.ord * MO_PAGE + MO_PAGE);
       for (const o of slice) {
-        const side = o.buyer_id === acc.id ? `заказчик, исполнитель ${escHtml(o.seller_login ?? "—")}` : `исполнитель, заказчик ${escHtml(o.buyer_login ?? "—")}`;
+        const isBuyer = o.buyer_id === acc.id;
+        const side = isBuyer ? `заказчик, исполнитель ${escHtml(o.seller_login ?? "—")}` : `исполнитель, заказчик ${escHtml(o.buyer_login ?? "—")}`;
         const title = escHtml(o.title);
-        const price = fmt(o.amount - o.fee);
+        // amount — валовая сумма (зарезервировано с заказчика), fee — комиссия
+        // рынка в казне, amount - fee — выплата исполнителю.
+        const money = isBuyer
+          ? `Зарезервировано ${fmt(o.amount)} (исполнителю ${fmt(o.amount - o.fee)} + комиссия ${fmt(o.fee)}).`
+          : `Выплата вам ${fmt(o.amount - o.fee)}.`;
         if (o.status === "held") {
-          sections.push(`Заказ #${o.id} «${title}»: в работе (${side}). Оплата ${price} зарезервирована.`);
+          sections.push(`Заказ #${o.id} «${title}»: в работе (${side}). ${money}`);
           if (o.seller_id === acc.id) kb.text(`Отправить работу #${o.id}`, `market_deliver:${o.id}`).row();
           if (o.buyer_id === acc.id) kb.text(`Открыть спор #${o.id}`, `market_dispute_wiz:${o.id}`).row();
         } else if (o.status === "delivered") {
@@ -253,16 +263,16 @@ export function registerMarketUi(sh: SharedCtx): void {
 
   /** История завершённых заказов, заявок и откликов: отдельно, чтобы не висела в основном экране. */
   async function myOrdersArchive(acc: AccountRow, page: number): Promise<{ text: string; kb: InlineKeyboard }> {
-    const rows = await sql.all<{ id: number; kind: string; title: string; status: string; reject_reason: string | null; amount: number; fee: number }>(
-      `SELECT o.id, 'order' AS kind, l.title, o.status, NULL AS reject_reason, o.amount, o.fee
+    const rows = await sql.all<{ id: number; kind: string; title: string; status: string; reject_reason: string | null; amount: number; fee: number; buyer_id: number }>(
+      `SELECT o.id, 'order' AS kind, l.title, o.status, NULL AS reject_reason, o.amount, o.fee, o.buyer_id
        FROM market_orders o JOIN market_lots l ON l.id = o.lot_id
        WHERE (o.buyer_id = ? OR o.seller_id = ?) AND o.status IN ('released','refunded')
        UNION ALL
-       SELECT a.id, 'application' AS kind, l.title, a.status, a.reject_reason, 0 AS amount, 0 AS fee
+       SELECT a.id, 'application' AS kind, l.title, a.status, a.reject_reason, 0 AS amount, 0 AS fee, 0 AS buyer_id
        FROM market_applications a JOIN market_lots l ON l.id = a.lot_id
        WHERE a.applicant_id = ? AND a.status IN ('approved','rejected')
        UNION ALL
-       SELECT s.id, 'submission' AS kind, t.title, s.status, s.reject_reason, 0 AS amount, 0 AS fee
+       SELECT s.id, 'submission' AS kind, t.title, s.status, s.reject_reason, 0 AS amount, 0 AS fee, 0 AS buyer_id
        FROM task_submissions s JOIN tasks t ON t.id = s.task_id
        WHERE s.account_id = ? AND s.status IN ('approved','rejected')
        ORDER BY 1 DESC LIMIT 100`,
@@ -280,7 +290,12 @@ export function registerMarketUi(sh: SharedCtx): void {
       const why = r.status === "rejected"
         ? r.reject_reason ? ` Причина: ${escHtml(r.reject_reason)}.` : " Отклонивший отказался комментировать отказ."
         : "";
-      if (r.kind === "order") return `Заказ #${r.id} «${escHtml(r.title)}»: ${label[r.status] ?? r.status} ${fmt(r.amount - r.fee)}.`;
+      if (r.kind === "order") {
+        // Сумма в истории — со своей стороны: заказчик видит, сколько было
+        // зарезервировано/вернулось, исполнитель — сколько выплачено.
+        const sum = r.buyer_id === acc.id ? fmt(r.amount) : fmt(r.amount - r.fee);
+        return `Заказ #${r.id} «${escHtml(r.title)}»: ${label[r.status] ?? r.status} ${sum}.`;
+      }
       if (r.kind === "application") return `Заявка #${r.id} на «${escHtml(r.title)}»: ${label[r.status] ?? r.status}.${why}`;
       return `Отклик #${r.id} на «${escHtml(r.title)}»: ${label[r.status] ?? r.status}.${why}`;
     });

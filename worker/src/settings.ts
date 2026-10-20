@@ -82,7 +82,7 @@ const SETTABLE: Record<string, (v: unknown) => boolean> = {
   transferSameRecipientSec: (v) => isPosInt(v),
   floodTransfersPerMin: (v) => isPosInt(v),
   repairTimeoutMinutes: (v) => isPosInt(v),
-  marketFeePercent: (v) => Number.isInteger(v) && (v as number) >= 0 && (v as number) <= 100,
+  marketFeePercent: (v) => Number.isInteger(v) && (v as number) >= 0 && (v as number) < 100,
   burnOnDelete: (v) => v === 0 || v === 1,
   adminChatId: (v) => typeof v === "string" && (v === "" || /^-?\d+$/.test(v)),
 };

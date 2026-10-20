@@ -3,7 +3,7 @@ import { makeSql, seededRand, T0 } from "./harness";
 import { ensureSystemAccounts, register, balanceOf, deleteAccount, systemAccountId } from "../src/domain/accounts";
 import { accrue } from "../src/domain/money";
 import { createTask, submitTask, reviewSubmission, grantApprovedTaskReward } from "../src/domain/tasks";
-import { createMarketLot, moderateMarketLot, applyToMarketLot, approveMarketApplication, deliverMarketOrder, confirmMarketOrder, disputeMarketOrder, resolveMarketDispute } from "../src/domain/market";
+import { createMarketLot, marketGross, moderateMarketLot, applyToMarketLot, approveMarketApplication, deliverMarketOrder, confirmMarketOrder, disputeMarketOrder, resolveMarketDispute } from "../src/domain/market";
 import { createCode, deleteCode, activateCode } from "../src/domain/codes";
 import { DEFAULT_SETTINGS } from "../src/settings";
 
@@ -78,7 +78,7 @@ describe("аудит 18.10: гонки и guard-триггеры", () => {
 
   it("F-033: confirm и resolve(seller) по одному заказу — выплата ровно одна", async () => {
     const { sql, u1, u2 } = await setup();
-    await accrue(sql, caps, { toId: u1.id, amount: 100, kind: "accrual", reason: "seed", ref: null, actorId: null, opId: "seed-buyer" }, T0);
+    await accrue(sql, caps, { toId: u1.id, amount: marketGross(100, 5), kind: "accrual", reason: "seed", ref: null, actorId: null, opId: "seed-buyer" }, T0);
     const lot = await createMarketLot(sql, { authorId: u1.id, title: "Задание", description: "Описание", price: 100, proofRequired: false, ts: T0 + 1 });
     await moderateMarketLot(sql, { lotId: lot.id, moderatorId: u1.id, approve: true, reason: null, ts: T0 + 2 });
     const app = await applyToMarketLot(sql, { lotId: lot.id, applicantId: u2.id, ts: T0 + 3 });
@@ -96,7 +96,7 @@ describe("аудит 18.10: гонки и guard-триггеры", () => {
     await sql.run("UPDATE market_orders SET status = 'disputed' WHERE id = ?", order.orderId); // только тест: статусный переход назад
     const resolved = await resolveMarketDispute(sql, { orderId: order.orderId, moderatorId: u1.id, winner: "seller", ts: T0 + 7 });
     expect(resolved.ok).toBe(false);
-    expect(await balanceOf(sql, u2.id)).toBe(95); // одна выплата, не две
+    expect(await balanceOf(sql, u2.id)).toBe(100); // одна выплата (net целиком), не две
     expect(await sql.all("SELECT id FROM ledger WHERE op_id = ?", `market:payout:${order.orderId}`)).toHaveLength(1);
   });
 
@@ -118,7 +118,7 @@ describe("аудит 18.10: гонки и guard-триггеры", () => {
     expect(second.ok).toBe(false);
 
     expect(await sql.all("SELECT id FROM market_orders WHERE lot_id = ?", lot.id)).toHaveLength(1);
-    expect(await balanceOf(sql, u1.id)).toBe(900); // одно списание, не два
+    expect(await balanceOf(sql, u1.id)).toBe(1000 - marketGross(100, 5)); // одно списание (gross), не два
     expect(await sql.all("SELECT id FROM ledger WHERE kind = 'purchase'")).toHaveLength(1);
   });
 
@@ -181,15 +181,27 @@ describe("аудит 18.10: гонки и guard-триггеры", () => {
     expect(allowed).toEqual({ ok: true, burned: 50 });
   });
 
-  it("F-037: лот price=1 не создаётся; подтверждение заказа с нулевой выплатой не висит", async () => {
+  it("F-037: композиция комиссии — net=1 допустим, нулевой выплаты больше не существует", async () => {
     const { sql, u1, u2 } = await setup();
+    // Старая модель: price=1, комиссия ceil(5%)=1 → выплата 0 → заказ висел вечно.
+    // Новая: price — сумма исполнителя, заказчику списывается gross=2, выплата 1.
     await expect(
-      createMarketLot(sql, { authorId: u1.id, title: "t", description: "d", price: 1, proofRequired: false, ts: T0 }),
-    ).rejects.toThrow(/не меньше 2/);
-    // Legacy-лот ценой 1 (создан до фикса): прямой INSERT, комиссия 100% → выплата 0.
-    await accrue(sql, caps, { toId: u1.id, amount: 1, kind: "accrual", reason: "seed", ref: null, actorId: null, opId: "seed" }, T0);
-    const lot = (await sql.all<{ id: number }>("SELECT id FROM market_lots ORDER BY id DESC LIMIT 1"))[0];
-    expect(lot).toBeUndefined(); // price=1 отклонён — лота нет
+      createMarketLot(sql, { authorId: u1.id, title: "t", description: "d", price: 0, proofRequired: false, ts: T0 }),
+    ).rejects.toThrow(/не меньше 1/);
+    await expect(
+      createMarketLot(sql, { authorId: u1.id, title: "t", description: "d", price: 1.5, proofRequired: false, ts: T0 }),
+    ).rejects.toThrow(/целым/);
+    // net=1 создаётся и полный цикл проходит с положительной выплатой.
+    await accrue(sql, caps, { toId: u1.id, amount: marketGross(1, 5), kind: "accrual", reason: "seed", ref: null, actorId: null, opId: "seed" }, T0);
+    const lot = await createMarketLot(sql, { authorId: u1.id, title: "Мелочь", description: "d", price: 1, proofRequired: false, ts: T0 });
+    await moderateMarketLot(sql, { lotId: lot.id, moderatorId: u1.id, approve: true, reason: null, ts: T0 + 1 });
+    const app = await applyToMarketLot(sql, { lotId: lot.id, applicantId: u2.id, ts: T0 + 2 });
+    if (!app.ok) throw new Error(app.reason);
+    const order = await approveMarketApplication(sql, { applicationId: app.applicationId, authorId: u1.id, feePercent: 5, ts: T0 + 3 });
+    if (!order.ok) throw new Error(order.reason);
+    await deliverMarketOrder(sql, { orderId: order.orderId, sellerId: u2.id, proofFileId: null, ts: T0 + 4 });
+    expect(await confirmMarketOrder(sql, { orderId: order.orderId, buyerId: u1.id, ts: T0 + 5 })).toEqual({ ok: true, amount: 1 });
+    expect(await balanceOf(sql, u2.id)).toBe(1);
   });
 
   it("F-038: исключение финального batch активации возвращает резерв слота", async () => {
