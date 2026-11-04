@@ -107,6 +107,7 @@ export function registerReportsUi(sh: SharedCtx): void {
     if (page > 0) kb.text("◀", `reports:${page - 1}:${tag ?? ""}`);
     if (rows.length === 3) kb.text("▶", `reports:${page + 1}:${tag ?? ""}`);
     if (page > 0 || rows.length === 3) kb.row();
+    kb.text("Обновить", `reports:${page}:${tag ?? ""}`).row();
     kb.text("Назад", "admin_menu");
     await ctx.answerCallbackQuery();
     await ctx.editMessageText(rows.map((r) => `${r.number} [${r.tag}]${r.status === "in_progress" ? " [в работе]" : ""} ${r.text ?? ""}`).join("\n") || "Новых жалоб и взятых в работу нет.", { reply_markup: kb });

@@ -6,7 +6,7 @@ import { DEFAULT_SETTINGS } from "../src/settings";
 import { memFlagStore } from "../src/flags";
 import { registerHandlers } from "../src/bot/handlers";
 import { createMarketLot, moderateMarketLot, applyToMarketLot } from "../src/domain/market";
-import { createReport } from "../src/domain/reports";
+import { createReport, claimReport } from "../src/domain/reports";
 import { createTask, submitTask } from "../src/domain/tasks";
 import { d1WizardStore } from "../src/flags";
 
@@ -81,6 +81,22 @@ describe("админские очереди в боте", () => {
     const card2 = sent[sent.length - 1]!;
     expect(card2.text).toContain("в работе");
     expect(JSON.stringify(card2.reply_markup)).not.toContain("report_claim:1");
+  });
+
+  it("список /reports: устаревшее сообщение обновляется кнопкой «Обновить»", async () => {
+    const { sql, bot, owner, user, sent, edited } = await setup();
+    await createReport(sql, { accountId: user.id, tag: "перевод", text: "завис", refKind: null, refId: null }, T0);
+    // Список отрендерился, пока жалоба была новой.
+    await bot.handleUpdate(cmd(1, owner.tg_id!, "/reports"));
+    await bot.handleUpdate(callback(2, owner.tg_id!, "reports:0:"));
+    const stale = edited[edited.length - 1]!;
+    expect(stale.text).not.toContain("в работе");
+    // Жалобу взяли в работу мимо списка (из карточки-уведомления).
+    await claimReport(sql, 1, owner.id, T0 + 1);
+    // Кнопка «Обновить» в том же сообщении перерисовывает его свежими данными.
+    await bot.handleUpdate(callback(3, owner.tg_id!, "reports:0:"));
+    const fresh = edited[edited.length - 1]!;
+    expect(fresh.text).toContain("в работе");
   });
 
   it("вкладка «Задания рынка на модерации» показывает объявление с названием, ценой, автором и описанием", async () => {
