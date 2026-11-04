@@ -4,7 +4,7 @@ import { isModuleOn } from "../flags";
 import { nowSec } from "../time";
 import { findByTgId } from "../domain/accounts";
 import { assertModerator } from "../domain/roles";
-import { claimReport, closeReport, listReports, reportsOf } from "../domain/reports";
+import { claimReport, closeReport, listOpenReports, reportsOf } from "../domain/reports";
 import { myReportsText, reportStatusLabel } from "./text";
 import type { SharedCtx } from "./shared";
 import { navKb } from "./shared";
@@ -100,15 +100,16 @@ export function registerReportsUi(sh: SharedCtx): void {
     try { assertModerator(acc); } catch (e) { return ctx.answerCallbackQuery((e as Error).message); }
     const page = Number(ctx.match![1]);
     const tag = ctx.match![2] || null;
-    const rows = await listReports(sql, "new", tag, page, 3);
+    // Взятые в работу остаются в списке: админ не должен терять жалобу, выйдя из карточки.
+    const rows = await listOpenReports(sql, tag, page, 3);
     const kb = new InlineKeyboard();
-    for (const r of rows) kb.text(`#${r.number} ${r.tag}`, `report:${r.id}`).row();
+    for (const r of rows) kb.text(`#${r.number} ${r.tag}${r.status === "in_progress" ? " (в работе)" : ""}`, `report:${r.id}`).row();
     if (page > 0) kb.text("◀", `reports:${page - 1}:${tag ?? ""}`);
     if (rows.length === 3) kb.text("▶", `reports:${page + 1}:${tag ?? ""}`);
     if (page > 0 || rows.length === 3) kb.row();
     kb.text("Назад", "admin_menu");
     await ctx.answerCallbackQuery();
-    await ctx.editMessageText(rows.map((r) => `${r.number} [${r.tag}] ${r.text ?? ""}`).join("\n") || "Новых жалоб нет.", { reply_markup: kb });
+    await ctx.editMessageText(rows.map((r) => `${r.number} [${r.tag}]${r.status === "in_progress" ? " [в работе]" : ""} ${r.text ?? ""}`).join("\n") || "Новых жалоб и взятых в работу нет.", { reply_markup: kb });
   });
 
   bot.callbackQuery(/^report:(\d+)$/, async (ctx) => {
@@ -118,14 +119,34 @@ export function registerReportsUi(sh: SharedCtx): void {
     const rows = await sql.all<{ number: string; tag: string; text: string | null; status: string }>("SELECT number, tag, text, status FROM reports WHERE id = ?", Number(ctx.match![1]));
     const r = rows[0];
     if (!r) return ctx.answerCallbackQuery("Жалоба не найдена");
-    const kb = new InlineKeyboard().text("Взять в работу", `report_claim:${ctx.match![1]}`).row().text("Ответить", `report_answer:${ctx.match![1]}`).row().text("Закрыть", `report_close:${ctx.match![1]}`).row().text("Назад", "admin_menu");
+    // «Взять в работу» есть только у новой жалобы; взятую видно в списке и в карточке.
+    const kb = new InlineKeyboard();
+    if (r.status === "new") kb.text("Взять в работу", `report_claim:${ctx.match![1]}`).row();
+    kb.text("Ответить", `report_answer:${ctx.match![1]}`).row();
+    if (r.status !== "closed") kb.text("Закрыть", `report_close:${ctx.match![1]}`).row();
+    kb.text("К списку жалоб", `reports:0:`).row().text("Назад", "admin_menu");
     await ctx.reply(`Жалоба ${r.number}\nТема: ${r.tag}\n${r.text ?? ""}\nСтатус: ${reportStatusLabel(r.status)}`, { reply_markup: kb });
     await ctx.answerCallbackQuery();
   });
 
   bot.callbackQuery(/^report_claim:(\d+)$/, async (ctx) => {
     const acc = await findByTgId(sql, ctx.from.id); if (!acc) return;
-    try { assertModerator(acc); const r = await claimReport(sql, Number(ctx.match![1]), acc.id, nowSec()); await ctx.answerCallbackQuery(`Обращение ${r.number} взято в работу`); }
+    try {
+      assertModerator(acc);
+      const r = await claimReport(sql, Number(ctx.match![1]), acc.id, nowSec());
+      // Карточка отправлена отдельным сообщением: правим её на месте, чтобы
+      // кнопка «Взять в работу» не висела у уже взятой жалобы.
+      try {
+        await ctx.editMessageText(`Жалоба ${r.number}\nТема: ${r.tag}\n${r.text ?? ""}\nСтатус: ${reportStatusLabel(r.status)}`, {
+          reply_markup: new InlineKeyboard()
+            .text("Ответить", `report_answer:${ctx.match![1]}`).row()
+            .text("Закрыть", `report_close:${ctx.match![1]}`).row()
+            .text("К списку жалоб", "reports:0:").row()
+            .text("Назад", "admin_menu"),
+        });
+      } catch { /* карточка могла уйти в чужом сообщении — всплывашки достаточно */ }
+      await ctx.answerCallbackQuery(`Обращение ${r.number} взято в работу`);
+    }
     catch (e) { await ctx.answerCallbackQuery((e as Error).message); }
   });
 

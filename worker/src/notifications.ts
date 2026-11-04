@@ -57,7 +57,7 @@ export async function telegramAdminNotifier(sql: Sql, botToken: string, adminCha
       const response = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ chat_id: chatId, text, reply_markup: { inline_keyboard: [[{ text: "Жалобы", callback_data: "reports:0:" }]] } }),
+        body: JSON.stringify({ chat_id: chatId, text, reply_markup: { inline_keyboard: [[{ text: "Жалобы (новые и в работе)", callback_data: "reports:0:" }]] } }),
       });
       if (!response.ok) console.error(`admin notification failed: ${response.status}`);
     } catch (error) {

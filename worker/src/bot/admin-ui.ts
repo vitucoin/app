@@ -13,7 +13,7 @@ import { balanceOf, findByLogin, findByTgId, setRole, systemAccountId } from "..
 import { accrue, correct, testGrant } from "../domain/money";
 import { codeActivations, createCode, deleteCode, listCodes } from "../domain/codes";
 import { pendingSubmissions, pendingTaskRewards } from "../domain/tasks";
-import { listReports } from "../domain/reports";
+import { listOpenReports, listReports } from "../domain/reports";
 import { closeMarketLot, marketGross, moderateMarketLot } from "../domain/market";
 import { escHtml, roleLabel } from "./text";
 import type { SharedCtx } from "./shared";
@@ -71,7 +71,7 @@ export function registerAdminUi(sh: SharedCtx): void {
 
   async function queueItems(kind: string): Promise<{ header: string; items: QueueItem[] }> {
     const header: Record<string, string> = {
-      reports: "Жалобы участников. Нажмите на жалобу, чтобы открыть её.",
+      reports: "Жалобы участников (новые и взятые в работу). Нажмите на жалобу, чтобы открыть её.",
       task_submissions: "Отклики школьников на задания. Проверьте доказательство и одобрите или отклоните.",
       rewards: "Одобренные отклики: награду начисляет владелец кнопкой «Начислить».",
       market_lots: "Задания и услуги школьников, ожидающие публикации на рынке. Одобрите или отклоните.",
@@ -80,9 +80,10 @@ export function registerAdminUi(sh: SharedCtx): void {
     };
     const items: QueueItem[] = [];
     if (kind === "reports") {
-      const rows = await listReports(sql, "new");
+      // Взятые в работу тоже показываем: иначе админ выходит из карточки и не может вернуться к жалобе.
+      const rows = await listOpenReports(sql);
       const authors = await loginMap(rows.map((r) => r.account_id));
-      for (const r of rows) items.push({ text: `Жалоба #${r.tag} (${r.number}) от ${authors.get(r.account_id) ?? "—"}: ${r.text ?? ""}`, buttons: [{ label: `#${r.tag} (${r.number})`, data: `report:${r.id}` }] });
+      for (const r of rows) items.push({ text: `Жалоба #${r.tag} (${r.number}) от ${authors.get(r.account_id) ?? "—"}${r.status === "in_progress" ? " — в работе" : ""}: ${r.text ?? ""}`, buttons: [{ label: `#${r.tag} (${r.number})`, data: `report:${r.id}` }] });
     }
     if (kind === "task_submissions") {
       const rows = await pendingSubmissions(sql);
@@ -168,7 +169,7 @@ export function registerAdminUi(sh: SharedCtx): void {
 
   function emptyQueueText(kind: string): string {
     const map: Record<string, string> = {
-      reports: "Новых жалоб нет.",
+      reports: "Новых жалоб и взятых в работу нет.",
       task_submissions: "Откликов на рассмотрении нет.",
       rewards: "Начислений в очереди нет.",
       market_lots: "На модерации ничего нет.",
