@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { makeSql, seededRand, T0 } from "./harness";
 import { ensureSystemAccounts, register } from "../src/domain/accounts";
-import { createReport, answerReport, listReports, reportByNumber, claimReport, closeReport } from "../src/domain/reports";
+import { createReport, answerReport, listReports, reportByNumber, claimReport, closeReport, listOpenReports } from "../src/domain/reports";
 import { DEFAULT_SETTINGS } from "../src/settings";
 
 async function setup() {
@@ -107,5 +107,28 @@ describe("жалобы", () => {
     await claimReport(sql, rep.id, owner.id, T0 + 1);
     const closed = await closeReport(sql, rep.id, owner.id, T0 + 2);
     expect(closed.status).toBe("closed");
+  });
+
+  it("очередь модерации держит взятые в работе и не отдаёт закрытые/отвеченные", async () => {
+    const { sql, owner, u } = await setup();
+    const a = await createReport(sql, { accountId: u.id, tag: "ошибка", text: "осталась новой", refKind: null, refId: null }, T0);
+    const b = await createReport(sql, { accountId: u.id, tag: "перевод", text: "взята в работу", refKind: null, refId: null }, T0 + 1);
+    const c = await createReport(sql, { accountId: u.id, tag: "другое", text: "будет закрыта", refKind: null, refId: null }, T0 + 2);
+    await claimReport(sql, b.id, owner.id, T0 + 3);
+    await closeReport(sql, c.id, owner.id, T0 + 4);
+    const open = await listOpenReports(sql);
+    expect(open.map((r) => r.id)).toEqual([b.id, a.id]);
+    expect(open.map((r) => r.status)).toEqual(["in_progress", "new"]);
+  });
+
+  it("очередь модерации фильтрует по тэгу и листается", async () => {
+    const { sql, u } = await setup();
+    for (let i = 0; i < 3; i++) await createReport(sql, { accountId: u.id, tag: "перевод", text: `т${i}`, refKind: null, refId: null }, T0 + i);
+    await createReport(sql, { accountId: u.id, tag: "ошибка", text: "не тот тэг", refKind: null, refId: null }, T0 + 10);
+    const tagged = await listOpenReports(sql, "перевод", 0, 2);
+    expect(tagged).toHaveLength(2);
+    expect(tagged.every((r) => r.tag === "перевод")).toBe(true);
+    const page1 = await listOpenReports(sql, "перевод", 1, 2);
+    expect(page1).toHaveLength(1);
   });
 });

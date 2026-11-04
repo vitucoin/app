@@ -55,6 +55,34 @@ describe("админские очереди в боте", () => {
     expect(JSON.stringify(list.reply_markup)).toContain("report:1");
   });
 
+  it("взятая в работу жалоба остаётся в очереди и в карточке — к ней можно вернуться", async () => {
+    const { sql, bot, owner, user, sent, edited } = await setup();
+    await createReport(sql, { accountId: user.id, tag: "перевод", text: "Перевод пропал", refKind: null, refId: null }, T0);
+    // Открыл карточку из очереди и взял в работу.
+    await bot.handleUpdate(callback(1, owner.tg_id!, "admin_queue:reports"));
+    await bot.handleUpdate(callback(2, owner.tg_id!, "report:1"));
+    const card = sent[sent.length - 1]!;
+    expect(JSON.stringify(card.reply_markup)).toContain("report_claim:1");
+    await bot.handleUpdate(callback(3, owner.tg_id!, "report_claim:1"));
+    // Карточка обновилась: «Взять в работу» исчез, «Ответить» и «К списку жалоб» остались.
+    const claimedCard = edited[edited.length - 1]!;
+    expect(claimedCard.text).toContain("в работе");
+    expect(JSON.stringify(claimedCard.reply_markup)).not.toContain("report_claim:1");
+    expect(JSON.stringify(claimedCard.reply_markup)).toContain("report_answer:1");
+    expect(JSON.stringify(claimedCard.reply_markup)).toContain("reports:0:");
+    // Вышел из меню жалоб и вернулся через /admin: жалоба всё ещё в списке, с пометкой.
+    await bot.handleUpdate(cmd(4, owner.tg_id!, "/admin"));
+    await bot.handleUpdate(callback(5, owner.tg_id!, "admin_queue:reports"));
+    const queue = edited[edited.length - 1]!;
+    expect(queue.text).toContain("R-000001");
+    expect(queue.text).toContain("в работе");
+    // Карточка из повторно открытого списка не предлагает взять в работу второй раз.
+    await bot.handleUpdate(callback(6, owner.tg_id!, "report:1"));
+    const card2 = sent[sent.length - 1]!;
+    expect(card2.text).toContain("в работе");
+    expect(JSON.stringify(card2.reply_markup)).not.toContain("report_claim:1");
+  });
+
   it("вкладка «Задания рынка на модерации» показывает объявление с названием, ценой, автором и описанием", async () => {
     const { sql, bot, owner, user, edited } = await setup();
     await createMarketLot(sql, { authorId: user.id, title: "Сделать сайт", description: "Лендинг на три экрана", price: 300, proofRequired: true, ts: T0 });

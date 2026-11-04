@@ -83,6 +83,17 @@ export async function listReports(sql: Sql, status: string | null, tag: string |
   return sql.all<ReportRow>(`SELECT * FROM reports WHERE ${where} ORDER BY id DESC LIMIT ? OFFSET ?`, ...params);
 }
 
+/**
+ * Очередь модерации: новые жалобы плюс взятые в работу. Взятая в работу жалоба
+ * не должна пропадать из очереди — иначе админ выходит из карточки и не может
+ * вернуться к ней (кнопка «Назад» ведёт в список, где её уже нет).
+ */
+export async function listOpenReports(sql: Sql, tag: string | null = null, page = 0, pageSize = 10): Promise<ReportRow[]> {
+  const where = ["status IN ('new','in_progress')", tag ? "tag = ?" : "1=1"].join(" AND ");
+  const params = [...(tag ? [tag] : []), pageSize, Math.max(0, page) * pageSize];
+  return sql.all<ReportRow>(`SELECT * FROM reports WHERE ${where} ORDER BY CASE status WHEN 'new' THEN 0 ELSE 1 END DESC, id DESC LIMIT ? OFFSET ?`, ...params);
+}
+
 export async function reportsOf(sql: Sql, accountId: number): Promise<ReportRow[]> {
   return sql.all<ReportRow>("SELECT * FROM reports WHERE account_id = ? ORDER BY id DESC LIMIT 100", accountId);
 }

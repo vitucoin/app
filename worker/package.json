@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "vitest run --dir tests"
+    "test": "vitest run --dir tests",
+    "test:workerd": "vitest run --config vitest.workerd.config.ts"
   },
   "dependencies": {
     "grammy": "^1.46.0",
@@ -13,9 +14,10 @@
     "qr-image": "^3.2.0"
   },
   "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.5.0",
     "@cloudflare/workers-types": "^5.20261008.1",
     "typescript": "^5.6.0",
-    "vitest": "^3.2.0",
+    "vitest": "^4.1.12",
     "wrangler": "^4.148.0"
   }
 }
